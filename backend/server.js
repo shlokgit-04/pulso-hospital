@@ -56,6 +56,7 @@ async function clerkAuth(token) {
   if (!token) return null;
   try {
     const { payload } = await jwtVerify(token, JWKS, { issuer: CLERK_ISSUER, clockTolerance: 30 });
+    console.error('[auth-debug] claims:', JSON.stringify({ sub: payload.sub, email: payload.email, email_verified: payload.email_verified, keys: Object.keys(payload) }));
     const userId = typeof payload.sub === 'string' && payload.sub ? payload.sub : null;
     if (!userId) return null;
     const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : null;
