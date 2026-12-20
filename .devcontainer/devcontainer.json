@@ -1,0 +1,8 @@
+{
+  "name": "Pulso Hospital",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "20" }
+  },
+  "postStartCommand": "cd /workspaces/pulso-hospital/backend && (PORT=10000 nohup node server.js > server.log 2>&1 &) && sleep 1 && curl -s -o /dev/null http://localhost:10000/"
+}
