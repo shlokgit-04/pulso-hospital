@@ -47,15 +47,20 @@
     window.Clerk.addListener(() => { if (window.Clerk.user && !state.token) start(); });
   }
 
+  function renderNotAuthorized() {
+    app.innerHTML = '<div class="login"><h1>Not authorized</h1><p class="muted">This console is restricted to the hospital administrator. Signed in as ' + esc(window.Clerk.user && window.Clerk.user.primaryEmailAddress ? window.Clerk.user.primaryEmailAddress.emailAddress : 'unknown') + '.</p><button class="sec" id="out">Sign out</button></div>';
+    document.getElementById('out').onclick = () => window.Clerk.signOut().then(() => renderLogin());
+  }
   async function start() {
     state.token = await getToken();
     try {
-      const me = await (await api('/api/admin/me')).json();
+      const meRes = await api('/api/admin/me');
+      if (!meRes.ok) { renderNotAuthorized(); return; }
+      const me = await meRes.json();
       state.email = me.email;
     } catch (e) {
       if (String(e.message) === 'unauthorized') return;
-      app.innerHTML = '<div class="login"><h1>Not authorized</h1><p class="muted">This console is restricted to the hospital administrator. Signed in as ' + esc(window.Clerk.user && window.Clerk.user.primaryEmailAddress ? window.Clerk.user.primaryEmailAddress.emailAddress : 'unknown') + '.</p><button class="sec" id="out">Sign out</button></div>';
-      document.getElementById('out').onclick = () => window.Clerk.signOut().then(() => renderLogin());
+      renderNotAuthorized();
       return;
     }
     connectWs();
@@ -64,8 +69,10 @@
   }
 
   async function refresh() {
-    const { patients } = await (await api('/api/patients')).json();
-    state.patients = patients;
+    const res = await api('/api/patients');
+    if (!res.ok) throw new Error('patients ' + res.status);
+    const { patients } = await res.json();
+    state.patients = patients || [];
     if (state.selected) {
       const p = patients.find((x) => x.id === state.selected);
       if (p) state.patients_find = p;
