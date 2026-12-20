@@ -71,4 +71,5 @@ public class PpgAnalyzer {
     }
 
     public synchronized float quality() { return lastQuality; }
+    public synchronized float lastBpm() { return lastBpm; }
 }
