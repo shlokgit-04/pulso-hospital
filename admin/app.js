@@ -32,14 +32,14 @@
   // ---------- boot ----------
   function waitForClerk() {
     return new Promise((resolve) => {
-      const t = setInterval(() => { if (window.Clerk) { clearInterval(t); resolve(); } }, 50);
-      setTimeout(() => { clearInterval(t); resolve(); }, 8000);
+      const t = setInterval(() => { if (window.Clerk && window.__internal_ClerkUICtor) { clearInterval(t); resolve(); } }, 50);
+      setTimeout(() => { clearInterval(t); resolve(); }, 15000);
     });
   }
 
   await waitForClerk();
   if (!window.Clerk) { app.innerHTML = '<div class="login"><h1>Authentication unavailable</h1><p class="muted">Clerk failed to load. Check the network and reload.</p></div>'; return; }
-  await window.Clerk.load();
+  await window.Clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor } });
 
   function renderLogin() {
     app.innerHTML = '<div class="login"><h1>Pulso Hospital — Doctor Console</h1><p class="muted">Sign in with your hospital account to continue.</p><button id="signin">Sign in</button></div>';
