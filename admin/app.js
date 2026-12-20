@@ -110,7 +110,7 @@
       } else if (m.type === 'camera_state') {
         if (m.patient_id === state.selected) { state.camLabel = m.camera; state.camStreaming = m.streaming; paintCam(); }
       } else if (m.type === 'bp') {
-        if (m.patient_id === state.selected && state.detail) { state.detail.bp.unshift(m); paintDetailLive(); }
+        if (m.patient_id === state.selected && state.detail && !state.detail.bp.some((b) => b.id === m.id)) { state.detail.bp.unshift(m); paintDetailLive(); }
       } else if (m.type === 'device_status') {
         if (!state.selected) renderList();
       }
@@ -297,7 +297,8 @@
       try {
         const res = await api('/api/patients/' + p.id + '/bp', { method: 'POST', body: JSON.stringify({ systolic: s, diastolic: dd, pulse: pl || undefined }) });
         if (res.status === 201) {
-          const j = await res.json(); state.detail.bp.unshift(j); paintDetailLive();
+          const j = await res.json();
+          if (!state.detail.bp.some((b) => b.id === j.id)) { state.detail.bp.unshift(j); paintDetailLive(); }
           document.getElementById('bp-sys').value = ''; document.getElementById('bp-dia').value = ''; document.getElementById('bp-pul').value = '';
           toast('BP logged');
         }
