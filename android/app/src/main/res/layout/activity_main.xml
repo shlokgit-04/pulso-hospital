@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="#F6F8FB" android:fillViewport="true">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="24dp">
+
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Pulso Monitor" android:textColor="#0F2E5C" android:textSize="26sp" android:textStyle="bold"/>
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Hospital bedside monitor" android:textColor="#5A6B85" android:textSize="14sp"
+            android:layout_marginBottom="16dp"/>
+
+        <LinearLayout android:id="@+id/vitals_card" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:background="#FFFFFF" android:padding="20dp"
+            android:layout_marginBottom="12dp">
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="PULSE" android:textColor="#5A6B85" android:textSize="12sp" android:letterSpacing="0.1"/>
+            <TextView android:id="@+id/big_bpm" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="--" android:textColor="#0F2E5C" android:textSize="72sp" android:textStyle="bold"/>
+            <TextView android:id="@+id/quality" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Place a fingertip over the rear camera" android:textColor="#0E9F8C" android:textSize="14sp"/>
+        </LinearLayout>
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:background="#FFFFFF" android:padding="20dp"
+            android:layout_marginBottom="12dp">
+            <TextView android:id="@+id/patient" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Not paired" android:textColor="#0F2E5C" android:textSize="16sp" android:textStyle="bold"/>
+            <TextView android:id="@+id/conn" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Link: idle" android:textColor="#5A6B85" android:textSize="14sp"/>
+            <TextView android:id="@+id/cam" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Camera: idle" android:textColor="#5A6B85" android:textSize="14sp"/>
+            <TextView android:id="@+id/status_log" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="" android:textColor="#5A6B85" android:textSize="12sp" android:layout_marginTop="8dp"/>
+        </LinearLayout>
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:background="#FFFFFF" android:padding="20dp"
+            android:layout_marginBottom="12dp">
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Pair with a patient" android:textColor="#0F2E5C" android:textSize="16sp" android:textStyle="bold"/>
+            <EditText android:id="@+id/base_url" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:hint="Backend URL" android:inputType="textUri" android:textSize="13sp" android:layout_marginTop="8dp"/>
+            <EditText android:id="@+id/code" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:hint="6-digit pairing code" android:inputType="number" android:maxLength="6" android:layout_marginTop="8dp"/>
+            <Button android:id="@+id/pair_btn" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="Pair device" android:layout_marginTop="8dp" android:backgroundTint="#0F2E5C" android:textColor="#FFFFFF"/>
+        </LinearLayout>
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:background="#FFFFFF" android:padding="20dp">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+                <Button android:id="@+id/start_btn" android:layout_width="0dp" android:layout_height="wrap_content"
+                    android:layout_weight="1" android:text="Start" android:backgroundTint="#0E9F8C" android:textColor="#FFFFFF"/>
+                <Button android:id="@+id/stop_btn" android:layout_width="0dp" android:layout_height="wrap_content"
+                    android:layout_weight="1" android:text="Stop" android:backgroundTint="#B3412F" android:textColor="#FFFFFF"
+                    android:layout_marginStart="8dp"/>
+            </LinearLayout>
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal"
+                android:layout_marginTop="8dp">
+                <Button android:id="@+id/switch_btn" android:layout_width="0dp" android:layout_height="wrap_content"
+                    android:layout_weight="1" android:text="Switch camera"/>
+                <Button android:id="@+id/stream_btn" android:layout_width="0dp" android:layout_height="wrap_content"
+                    android:layout_weight="1" android:text="Streaming: ON" android:layout_marginStart="8dp"/>
+            </LinearLayout>
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Keep the app open once to grant camera access; after that monitoring and streaming continue while minimized. BP monitor pairing (Bluetooth LE blood-pressure profile) is planned; blood-pressure values are entered manually on the doctor console today."
+                android:textColor="#5A6B85" android:textSize="12sp" android:layout_marginTop="12dp"/>
+        </LinearLayout>
+    </LinearLayout>
+</ScrollView>
