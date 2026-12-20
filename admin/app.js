@@ -289,10 +289,19 @@
       if (res.status === 200) { state.selected = null; state.detail = null; await refresh(); renderList(); }
     };
     document.getElementById('bp-add').onclick = async () => {
+      const btn = document.getElementById('bp-add');
+      if (btn.dataset.busy) return;
       const s = parseInt(document.getElementById('bp-sys').value, 10), dd = parseInt(document.getElementById('bp-dia').value, 10), pl = parseInt(document.getElementById('bp-pul').value, 10);
       if (!s || !dd) { toast('Systolic and diastolic required'); return; }
-      const res = await api('/api/patients/' + p.id + '/bp', { method: 'POST', body: JSON.stringify({ systolic: s, diastolic: dd, pulse: pl || undefined }) });
-      if (res.status === 201) { const j = await res.json(); state.detail.bp.unshift(j); paintDetailLive(); toast('BP logged'); }
+      btn.dataset.busy = '1'; btn.disabled = true;
+      try {
+        const res = await api('/api/patients/' + p.id + '/bp', { method: 'POST', body: JSON.stringify({ systolic: s, diastolic: dd, pulse: pl || undefined }) });
+        if (res.status === 201) {
+          const j = await res.json(); state.detail.bp.unshift(j); paintDetailLive();
+          document.getElementById('bp-sys').value = ''; document.getElementById('bp-dia').value = ''; document.getElementById('bp-pul').value = '';
+          toast('BP logged');
+        }
+      } finally { btn.dataset.busy = ''; btn.disabled = false; }
     };
     paintDetailLive();
   }
