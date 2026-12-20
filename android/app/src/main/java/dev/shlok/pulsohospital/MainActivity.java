@@ -26,7 +26,7 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 
 public class MainActivity extends Activity {
-    public static final String DEFAULT_BASE_URL = "https://stunning-meme-gxqp59q7j65vhp4p-10000.app.github.dev";
+    public static final String DEFAULT_BASE_URL = "https://pulso-hospital.onrender.com";
 
     private static final int REQ_PERMS = 7;
     private OkHttpClient http = new OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build();
