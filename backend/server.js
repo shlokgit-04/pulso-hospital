@@ -11,7 +11,7 @@ import * as db from './db.js';
 
 const CLERK_ISSUER = process.env.CLERK_ISSUER || 'https://giving-corgi-4819.clerk.accounts.dev';
 const JWKS = createRemoteJWKSet(new URL(`${CLERK_ISSUER}/.well-known/jwks.json`));
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'shlokvane04@gmail.com').toLowerCase();
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'vaneshlok04@gmail.com').toLowerCase();
 const PORT = Number(process.env.PORT || 8080);
 const DEVICE_OFFLINE_AFTER_MS = 45000;
 const FRAME_MAX_BYTES = 500000;
