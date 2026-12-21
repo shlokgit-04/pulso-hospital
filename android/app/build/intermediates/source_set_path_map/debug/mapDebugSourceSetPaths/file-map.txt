@@ -1,0 +1,8 @@
+dev.shlok.pulsohospital.app-security-crypto-1.1.0-alpha06-0 /tmp/.gradle/caches/8.9/transforms/0fc237f0299067d1bd5731f3b977d08b/transformed/security-crypto-1.1.0-alpha06/res
+dev.shlok.pulsohospital.app-pngs-1 /tmp/ph/android/app/build/generated/res/pngs/debug
+dev.shlok.pulsohospital.app-resValues-2 /tmp/ph/android/app/build/generated/res/resValues/debug
+dev.shlok.pulsohospital.app-packageDebugResources-3 /tmp/ph/android/app/build/intermediates/incremental/debug/packageDebugResources/merged.dir
+dev.shlok.pulsohospital.app-packageDebugResources-4 /tmp/ph/android/app/build/intermediates/incremental/debug/packageDebugResources/stripped.dir
+dev.shlok.pulsohospital.app-debug-5 /tmp/ph/android/app/build/intermediates/merged_res/debug/mergeDebugResources
+dev.shlok.pulsohospital.app-debug-6 /tmp/ph/android/app/src/debug/res
+dev.shlok.pulsohospital.app-main-7 /tmp/ph/android/app/src/main/res

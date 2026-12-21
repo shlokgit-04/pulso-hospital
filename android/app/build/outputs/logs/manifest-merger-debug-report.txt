@@ -1,0 +1,122 @@
+-- Merging decision tree log ---
+manifest
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:2:1-43:12
+INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml:2:1-43:12
+INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml:2:1-43:12
+INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml:2:1-43:12
+MERGED from [androidx.security:security-crypto:1.1.0-alpha06] /tmp/.gradle/caches/8.9/transforms/0fc237f0299067d1bd5731f3b977d08b/transformed/security-crypto-1.1.0-alpha06/AndroidManifest.xml:17:1-22:12
+	package
+		INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml
+	android:versionName
+		INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml
+	android:versionCode
+		INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml
+	xmlns:android
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:2:11-69
+uses-permission#android.permission.CAMERA
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:4:5-65
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:4:22-62
+uses-permission#android.permission.INTERNET
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:5:5-67
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:5:22-64
+uses-permission#android.permission.ACCESS_NETWORK_STATE
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:6:5-79
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:6:22-76
+uses-permission#android.permission.FOREGROUND_SERVICE
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:7:5-77
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:7:22-74
+uses-permission#android.permission.FOREGROUND_SERVICE_CAMERA
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:8:5-84
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:8:22-81
+uses-permission#android.permission.FOREGROUND_SERVICE_DATA_SYNC
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:9:5-87
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:9:22-84
+uses-permission#android.permission.POST_NOTIFICATIONS
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:10:5-77
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:10:22-74
+uses-permission#android.permission.RECEIVE_BOOT_COMPLETED
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:11:5-81
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:11:22-78
+uses-permission#android.permission.WAKE_LOCK
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:12:5-68
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:12:22-65
+uses-permission#android.permission.BLUETOOTH_CONNECT
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:13:5-76
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:13:22-73
+uses-feature#android.hardware.camera
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:15:5-85
+	android:required
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:15:58-82
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:15:19-57
+application
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:17:5-42:19
+INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml:17:5-42:19
+	android:extractNativeLibs
+		INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml
+	android:label
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:18:9-39
+	android:icon
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:19:9-43
+	android:allowBackup
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:20:9-36
+	android:theme
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:21:9-40
+activity#dev.shlok.pulsohospital.MainActivity
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:22:9-30:20
+	android:launchMode
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:25:13-44
+	android:exported
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:24:13-36
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:23:13-41
+intent-filter#action:name:android.intent.action.MAIN+category:name:android.intent.category.LAUNCHER
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:26:13-29:29
+action#android.intent.action.MAIN
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:27:17-69
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:27:25-66
+category#android.intent.category.LAUNCHER
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:28:17-77
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:28:27-74
+service#dev.shlok.pulsohospital.MonitorService
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:31:9-34:63
+	android:exported
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:33:13-37
+	android:foregroundServiceType
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:34:13-60
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:32:13-43
+receiver#dev.shlok.pulsohospital.BootReceiver
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:35:9-41:20
+	android:exported
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:37:13-37
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:36:13-41
+intent-filter#action:name:android.intent.action.BOOT_COMPLETED
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:38:13-40:29
+action#android.intent.action.BOOT_COMPLETED
+ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:39:17-79
+	android:name
+		ADDED from /tmp/ph/android/app/src/main/AndroidManifest.xml:39:25-76
+uses-sdk
+INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml
+INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml
+MERGED from [androidx.security:security-crypto:1.1.0-alpha06] /tmp/.gradle/caches/8.9/transforms/0fc237f0299067d1bd5731f3b977d08b/transformed/security-crypto-1.1.0-alpha06/AndroidManifest.xml:20:5-44
+MERGED from [androidx.security:security-crypto:1.1.0-alpha06] /tmp/.gradle/caches/8.9/transforms/0fc237f0299067d1bd5731f3b977d08b/transformed/security-crypto-1.1.0-alpha06/AndroidManifest.xml:20:5-44
+	android:targetSdkVersion
+		INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml
+	android:minSdkVersion
+		INJECTED from /tmp/ph/android/app/src/main/AndroidManifest.xml

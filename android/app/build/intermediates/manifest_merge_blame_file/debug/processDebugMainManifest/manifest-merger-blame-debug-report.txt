@@ -1,0 +1,105 @@
+1<?xml version="1.0" encoding="utf-8"?>
+2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+3    package="dev.shlok.pulsohospital"
+4    android:versionCode="3"
+5    android:versionName="1.1.0" >
+6
+7    <uses-sdk
+8        android:minSdkVersion="26"
+9        android:targetSdkVersion="34" />
+10
+11    <uses-permission android:name="android.permission.CAMERA" />
+11-->/tmp/ph/android/app/src/main/AndroidManifest.xml:4:5-65
+11-->/tmp/ph/android/app/src/main/AndroidManifest.xml:4:22-62
+12    <uses-permission android:name="android.permission.INTERNET" />
+12-->/tmp/ph/android/app/src/main/AndroidManifest.xml:5:5-67
+12-->/tmp/ph/android/app/src/main/AndroidManifest.xml:5:22-64
+13    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+13-->/tmp/ph/android/app/src/main/AndroidManifest.xml:6:5-79
+13-->/tmp/ph/android/app/src/main/AndroidManifest.xml:6:22-76
+14    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+14-->/tmp/ph/android/app/src/main/AndroidManifest.xml:7:5-77
+14-->/tmp/ph/android/app/src/main/AndroidManifest.xml:7:22-74
+15    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+15-->/tmp/ph/android/app/src/main/AndroidManifest.xml:8:5-84
+15-->/tmp/ph/android/app/src/main/AndroidManifest.xml:8:22-81
+16    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+16-->/tmp/ph/android/app/src/main/AndroidManifest.xml:9:5-87
+16-->/tmp/ph/android/app/src/main/AndroidManifest.xml:9:22-84
+17    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+17-->/tmp/ph/android/app/src/main/AndroidManifest.xml:10:5-77
+17-->/tmp/ph/android/app/src/main/AndroidManifest.xml:10:22-74
+18    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+18-->/tmp/ph/android/app/src/main/AndroidManifest.xml:11:5-81
+18-->/tmp/ph/android/app/src/main/AndroidManifest.xml:11:22-78
+19    <uses-permission android:name="android.permission.WAKE_LOCK" />
+19-->/tmp/ph/android/app/src/main/AndroidManifest.xml:12:5-68
+19-->/tmp/ph/android/app/src/main/AndroidManifest.xml:12:22-65
+20    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+20-->/tmp/ph/android/app/src/main/AndroidManifest.xml:13:5-76
+20-->/tmp/ph/android/app/src/main/AndroidManifest.xml:13:22-73
+21
+22    <uses-feature
+22-->/tmp/ph/android/app/src/main/AndroidManifest.xml:15:5-85
+23        android:name="android.hardware.camera"
+23-->/tmp/ph/android/app/src/main/AndroidManifest.xml:15:19-57
+24        android:required="false" />
+24-->/tmp/ph/android/app/src/main/AndroidManifest.xml:15:58-82
+25
+26    <application
+26-->/tmp/ph/android/app/src/main/AndroidManifest.xml:17:5-42:19
+27        android:allowBackup="false"
+27-->/tmp/ph/android/app/src/main/AndroidManifest.xml:20:9-36
+28        android:debuggable="true"
+29        android:extractNativeLibs="false"
+30        android:icon="@mipmap/ic_launcher"
+30-->/tmp/ph/android/app/src/main/AndroidManifest.xml:19:9-43
+31        android:label="Pulso Hospital"
+31-->/tmp/ph/android/app/src/main/AndroidManifest.xml:18:9-39
+32        android:theme="@style/AppTheme" >
+32-->/tmp/ph/android/app/src/main/AndroidManifest.xml:21:9-40
+33        <activity
+33-->/tmp/ph/android/app/src/main/AndroidManifest.xml:22:9-30:20
+34            android:name="dev.shlok.pulsohospital.MainActivity"
+34-->/tmp/ph/android/app/src/main/AndroidManifest.xml:23:13-41
+35            android:exported="true"
+35-->/tmp/ph/android/app/src/main/AndroidManifest.xml:24:13-36
+36            android:launchMode="singleTask" >
+36-->/tmp/ph/android/app/src/main/AndroidManifest.xml:25:13-44
+37            <intent-filter>
+37-->/tmp/ph/android/app/src/main/AndroidManifest.xml:26:13-29:29
+38                <action android:name="android.intent.action.MAIN" />
+38-->/tmp/ph/android/app/src/main/AndroidManifest.xml:27:17-69
+38-->/tmp/ph/android/app/src/main/AndroidManifest.xml:27:25-66
+39
+40                <category android:name="android.intent.category.LAUNCHER" />
+40-->/tmp/ph/android/app/src/main/AndroidManifest.xml:28:17-77
+40-->/tmp/ph/android/app/src/main/AndroidManifest.xml:28:27-74
+41            </intent-filter>
+42        </activity>
+43
+44        <service
+44-->/tmp/ph/android/app/src/main/AndroidManifest.xml:31:9-34:63
+45            android:name="dev.shlok.pulsohospital.MonitorService"
+45-->/tmp/ph/android/app/src/main/AndroidManifest.xml:32:13-43
+46            android:exported="false"
+46-->/tmp/ph/android/app/src/main/AndroidManifest.xml:33:13-37
+47            android:foregroundServiceType="camera|dataSync" />
+47-->/tmp/ph/android/app/src/main/AndroidManifest.xml:34:13-60
+48
+49        <receiver
+49-->/tmp/ph/android/app/src/main/AndroidManifest.xml:35:9-41:20
+50            android:name="dev.shlok.pulsohospital.BootReceiver"
+50-->/tmp/ph/android/app/src/main/AndroidManifest.xml:36:13-41
+51            android:exported="false" >
+51-->/tmp/ph/android/app/src/main/AndroidManifest.xml:37:13-37
+52            <intent-filter>
+52-->/tmp/ph/android/app/src/main/AndroidManifest.xml:38:13-40:29
+53                <action android:name="android.intent.action.BOOT_COMPLETED" />
+53-->/tmp/ph/android/app/src/main/AndroidManifest.xml:39:17-79
+53-->/tmp/ph/android/app/src/main/AndroidManifest.xml:39:25-76
+54            </intent-filter>
+55        </receiver>
+56    </application>
+57
+58</manifest>

@@ -1,0 +1,38 @@
+{
+    "logs": [
+        {
+            "outputFile": "dev.shlok.pulsohospital.app-debug-5:/values_values.arsc.flat",
+            "map": [
+                {
+                    "source": "/tmp/ph/android/app/src/main/res/values/strings.xml",
+                    "from": {
+                        "startLines": "2",
+                        "startColumns": "4",
+                        "startOffsets": "55",
+                        "endColumns": "51",
+                        "endOffsets": "102"
+                    }
+                },
+                {
+                    "source": "/tmp/ph/android/app/src/main/res/values/themes.xml",
+                    "from": {
+                        "startLines": "2",
+                        "startColumns": "4",
+                        "startOffsets": "55",
+                        "endLines": "7",
+                        "endColumns": "12",
+                        "endOffsets": "374"
+                    },
+                    "to": {
+                        "startLines": "3",
+                        "startColumns": "4",
+                        "startOffsets": "107",
+                        "endLines": "8",
+                        "endColumns": "12",
+                        "endOffsets": "426"
+                    }
+                }
+            ]
+        }
+    ]
+}
