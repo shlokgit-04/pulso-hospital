@@ -19,51 +19,52 @@
   };
   const fmtTime = (iso) => iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
 
-  async function getToken() { return await window.Clerk.session.getToken(); }
   async function api(path, opts = {}) {
-    const token = await getToken();
+    const token = state.token;
     const res = await fetch(CFG.API_BASE + path, {
       ...opts,
       headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}), ...(opts.headers || {}) },
     });
-    if (res.status === 401) { renderLogin(); throw new Error('unauthorized'); }
+    if (res.status === 401) {
+      state.token = null; localStorage.removeItem('pulso_admin_token');
+      renderLogin(); throw new Error('unauthorized');
+    }
     return res;
   }
 
   // ---------- boot ----------
-  function waitForClerk() {
-    return new Promise((resolve) => {
-      const t = setInterval(() => { if (window.Clerk) { clearInterval(t); resolve(); } }, 50);
-      setTimeout(() => { clearInterval(t); resolve(); }, 8000);
-    });
-  }
-
-  await waitForClerk();
-  if (!window.Clerk) { app.innerHTML = '<div class="login"><h1>Authentication unavailable</h1><p class="muted">Clerk failed to load. Check the network and reload.</p></div>'; return; }
-  await window.Clerk.load();
-
   function renderLogin() {
-    app.innerHTML = '<div class="login"><h1>Pulso Hospital — Doctor Console</h1><p class="muted">Sign in with your hospital account to continue.</p><button id="signin">Sign in</button></div>';
-    document.getElementById('signin').onclick = () => window.Clerk.openSignIn();
-    window.Clerk.addListener(() => { if (window.Clerk.user && !state.token) start(); });
-  }
-
-  function showNotAuthorized() {
-    const who = window.Clerk.user && window.Clerk.user.primaryEmailAddress ? window.Clerk.user.primaryEmailAddress.emailAddress : 'unknown';
-    app.innerHTML = '<div class="login"><h1>Not authorized</h1><p class="muted">This console is restricted to the hospital administrator. Signed in as ' + esc(who) + '.</p><button class="sec" id="out">Sign out</button></div>';
-    document.getElementById('out').onclick = () => window.Clerk.signOut().then(() => location.reload());
+    app.innerHTML = '<div class="login"><h1>Pulso Hospital — Doctor Console</h1><p class="muted">Sign in to continue.</p>'
+      + '<form id="loginform" autocomplete="off"><input id="lu" placeholder="Username" autocomplete="username">'
+      + '<input id="lp" type="password" placeholder="Password" autocomplete="current-password">'
+      + '<button type="submit">Sign in</button><p id="lerr" class="lerr"></p></form></div>';
+    document.getElementById('loginform').onsubmit = async (e) => {
+      e.preventDefault();
+      const err = document.getElementById('lerr');
+      err.textContent = '';
+      try {
+        const res = await fetch(CFG.API_BASE + '/api/admin/login', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: document.getElementById('lu').value.trim(), password: document.getElementById('lp').value }),
+        });
+        if (!res.ok) { err.textContent = 'Wrong username or password'; return; }
+        const data = await res.json();
+        state.token = data.token;
+        localStorage.setItem('pulso_admin_token', data.token);
+        start();
+      } catch (e2) { err.textContent = 'Could not reach the server. Try again.'; }
+    };
   }
 
   async function start() {
-    state.token = await getToken();
     try {
       const res = await api('/api/admin/me');
-      if (res.status === 403) { showNotAuthorized(); return; }
       const me = await res.json();
       state.email = me.email;
     } catch (e) {
       if (String(e.message) === 'unauthorized') return;
-      showNotAuthorized();
+      app.innerHTML = '<div class="login"><h1>Connection problem</h1><p class="muted">Could not reach the hospital server. Check the network and reload.</p></div>';
       return;
     }
     connectWs();
@@ -495,5 +496,6 @@
     el.textContent = msg; clearTimeout(toastT); toastT = setTimeout(() => el.remove(), 2600);
   }
 
-  if (window.Clerk.user) start(); else renderLogin();
+  state.token = localStorage.getItem('pulso_admin_token') || null;
+  if (state.token) start(); else renderLogin();
 })();
