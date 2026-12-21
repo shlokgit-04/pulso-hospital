@@ -1,25 +1,22 @@
 // Pulso Hospital Monitoring - API + realtime relay
-// v2: doctor auth via Clerk (admin console); hospital staff auth via backend accounts;
+// v2: doctor auth via a single admin username/password; hospital staff auth via backend accounts;
 //     tablets register with a staff login and are assigned to one patient (pairing codes removed).
 import fs from 'fs';
 import express from 'express';
 import http from 'http';
 import crypto from 'crypto';
 import { WebSocketServer } from 'ws';
-import { createRemoteJWKSet, jwtVerify } from 'jose';
 import * as db from './db.js';
 
-const CLERK_ISSUER = process.env.CLERK_ISSUER || 'https://giving-corgi-4819.clerk.accounts.dev';
-const JWKS = createRemoteJWKSet(new URL(`${CLERK_ISSUER}/.well-known/jwks.json`));
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'vaneshlok04@gmail.com').toLowerCase();
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'shlok');
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '123';
+const ADMIN_TOKEN = crypto.createHash('sha256').update(`pulso-admin|${ADMIN_USERNAME}|${ADMIN_PASSWORD}`).digest('hex');
 const PORT = Number(process.env.PORT || 8080);
 const DEVICE_OFFLINE_AFTER_MS = 45000;
 const FRAME_MAX_BYTES = 500000;
 const FRAME_MIN_INTERVAL_MS = 900;
 const READING_MIN_INTERVAL_MS = 1200;
 const CAMERA_IDLE_AFTER_MS = 15000;
-// Local-dev-only admin test bypass: never active when a database is configured.
-const DEV_BYPASS = !process.env.DATABASE_URL && process.env.DEV_FAKE_CLERK === '1';
 
 const ALLOWED_ORIGINS = new Set((process.env.ALLOWED_ORIGINS ||
   'https://shlok.is-a.dev,http://localhost:5173,http://localhost:8080,http://127.0.0.1:5173')
@@ -52,41 +49,19 @@ function rateLimit(key, max, windowMs) {
 }
 
 // ---------- auth ----------
-async function clerkAuth(token) {
-  if (DEV_BYPASS && token === 'dev-admin') {
-    return { userId: 'dev-admin', email: ADMIN_EMAIL, emailVerified: true };
-  }
-  if (!token) return null;
-  try {
-    const { payload } = await jwtVerify(token, JWKS, { issuer: CLERK_ISSUER, clockTolerance: 30 });
-    const userId = typeof payload.sub === 'string' && payload.sub ? payload.sub : null;
-    if (!userId) return null;
-    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : null;
-    const emailVerified = payload.email_verified === true || payload.email_verified === 'true';
-    return { userId, email, emailVerified };
-  } catch {
-    return null;
-  }
-}
-function isAdmin(auth) {
-  return !!auth && auth.emailVerified && auth.email === ADMIN_EMAIL;
-}
-async function requireAdmin(req, res, next) {
+function requireAdmin(req, res, next) {
   const h = req.headers.authorization || '';
   const token = h.startsWith('Bearer ') ? h.slice(7).trim() : null;
-  const auth = await clerkAuth(token);
-  if (!auth) return res.status(401).json({ error: 'Unauthorized' });
-  if (!isAdmin(auth)) return res.status(403).json({ error: 'Forbidden: admin access only' });
-  req.auth = auth;
+  if (!token || token !== ADMIN_TOKEN) return res.status(401).json({ error: 'Unauthorized' });
+  req.auth = { userId: 'admin', email: ADMIN_USERNAME, emailVerified: true };
   next();
 }
-// staff token OR verified Clerk admin
+// staff token OR the console admin token
 async function requireStaff(req, res, next) {
   const h = req.headers.authorization || '';
   const token = h.startsWith('Bearer ') ? h.slice(7).trim() : null;
   if (!token) return res.status(401).json({ error: 'Unauthorized' });
-  const auth = await clerkAuth(token);
-  if (auth && isAdmin(auth)) { req.staff = { id: 'clerk-admin', name: 'Administrator', email: auth.email, role: 'admin' }; return next(); }
+  if (token === ADMIN_TOKEN) { req.staff = { id: 'admin', name: 'Administrator', email: ADMIN_USERNAME, role: 'admin' }; return next(); }
   const staff = await db.getStaffByTokenHash(db.sha256(token));
   if (!staff) return res.status(401).json({ error: 'Unauthorized' });
   req.staff = staff;
@@ -236,7 +211,16 @@ app.get('/api/health', (req, res) => {
   res.json({ ok: true, service: 'pulso-hospital-api', version: 2, memory_mode: db.memoryMode, time: new Date().toISOString() });
 });
 
-// --- admin (Clerk) ---
+// --- admin (username + password) ---
+app.post('/api/admin/login', (req, res) => {
+  const ip = (req.socket.remoteAddress || 'x').replace(/[^\w:.-]/g, '');
+  if (!rateLimit('adminlogin:' + ip, 15, 60000)) return res.status(429).json({ error: 'Too many attempts, try again in a minute' });
+  const b = req.body || {};
+  const u = typeof b.username === 'string' ? b.username.trim() : '';
+  const p = typeof b.password === 'string' ? b.password : '';
+  if (u !== ADMIN_USERNAME || p !== ADMIN_PASSWORD) return res.status(401).json({ error: 'Wrong username or password' });
+  res.json({ token: ADMIN_TOKEN, email: ADMIN_USERNAME });
+});
 app.get('/api/admin/me', requireAdmin, (req, res) => {
   res.json({ admin: true, email: req.auth.email, user_id: req.auth.userId });
 });
@@ -248,7 +232,7 @@ app.get('/api/admin/stats', requireAdmin, async (req, res) => {
 app.get('/api/patients', requireStaff, async (req, res) => {
   try {
     const patients = await db.listPatients();
-    const isClerkAdmin = req.staff.id === 'clerk-admin';
+    const isConsoleAdmin = req.staff.id === 'admin';
     const out = [];
     for (const p of patients) {
       const devices = (await db.listAllDevices()).filter((d) => d.patient_id === p.id);
@@ -261,7 +245,7 @@ app.get('/api/patients', requireStaff, async (req, res) => {
         bp_available: devOut.some((d) => d.online),
         last_reading: latestReading.get(p.id) || null,
       };
-      out.push(isClerkAdmin ? { ...base, notes: p.notes, last_sync: devOut.reduce((acc, d) => Math.max(acc, d.last_seen_at ? new Date(d.last_seen_at).getTime() : 0), 0) || null } : base);
+      out.push(isConsoleAdmin ? { ...base, notes: p.notes, last_sync: devOut.reduce((acc, d) => Math.max(acc, d.last_seen_at ? new Date(d.last_seen_at).getTime() : 0), 0) || null } : base);
     }
     res.json({ patients: out });
   } catch (e) { res.status(500).json({ error: 'db_error' }); }
@@ -514,8 +498,7 @@ server.on('upgrade', async (req, socket, head) => {
       onDeviceSocket(ws);
     });
   } else {
-    const auth = await clerkAuth(token);
-    if (!auth || !isAdmin(auth)) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
+    if (token !== ADMIN_TOKEN) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
     wss.handleUpgrade(req, socket, head, (ws) => {
       ws.isDevice = false;
       onDoctorSocket(ws);
@@ -630,15 +613,6 @@ h1{font-size:22px} code{background:#e8eef7;padding:2px 6px;border-radius:4px} .o
 <p>Memory mode: <code>${db.memoryMode}</code></p></body></html>`;
 }
 
-// local dev seed (memory mode + dev bypass only)
-if (DEV_BYPASS) {
-  (async () => {
-    const p = await db.createPatient({ display_name: 'TEST PATIENT (simulated)', room: 'W-101', age: 45, notes: 'Dev seed - simulated data only' });
-    await db.createStaffUser({ name: 'Dev Nurse', email: 'nurse@pulso.local', password: 'devpass123', role: 'staff' });
-    console.log(`DEV_SEED patient=${p.id} staff=nurse@pulso.local`);
-  })();
-}
-
 // Boot migration: applies migration.sql (idempotent) so new columns/tables exist before serving.
 if (!db.memoryMode) {
   try {
@@ -652,5 +626,5 @@ if (!db.memoryMode) {
 }
 
 server.listen(PORT, () => {
-  console.log(`pulso-hospital-api listening on ${PORT} memory_mode=${db.memoryMode} dev_bypass=${DEV_BYPASS}`);
+  console.log(`pulso-hospital-api listening on ${PORT} memory_mode=${db.memoryMode}`);
 });
