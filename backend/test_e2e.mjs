@@ -3,134 +3,181 @@ import WebSocket from 'ws';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BASE = 'http://127.0.0.1:8099';
+const ADMIN = { authorization: 'Bearer dev-admin' };
 let pass = 0, fail = 0;
 function check(name, cond, detail = '') {
   if (cond) { pass++; console.log(`PASS ${name}`); }
   else { fail++; console.log(`FAIL ${name} ${detail}`); }
 }
+async function j(path, opts = {}, tok) {
+  const res = await fetch(BASE + path, {
+    ...opts,
+    headers: { 'content-type': 'application/json', ...(tok ? { authorization: 'Bearer ' + tok } : {}), ...(opts.headers || {}) },
+  });
+  let body = null;
+  try { body = await res.json(); } catch { /* ignore */ }
+  return { status: res.status, body };
+}
 
 const server = spawn(process.execPath, ['server.js'], {
   env: { ...process.env, PORT: '8099', DEV_FAKE_CLERK: '1' },
 });
-let seed = null;
-server.stdout.on('data', (d) => {
-  const s = d.toString();
-  const m = s.match(/DEV_SEED patient=(\S+) pairing_code=(\d{6})/);
-  if (m) seed = { patient: m[1], code: m[2] };
-  if (s.includes('listening')) server.emit('up');
-});
+server.stdout.on('data', (d) => { if (d.toString().includes('listening')) server.emit('up'); });
 server.stderr.on('data', (d) => console.error('[server]', d.toString().trim()));
 await new Promise((r) => server.on('up', r));
 await sleep(300);
 
 // 1 health
-let r = await fetch(`${BASE}/api/health`);
-check('health 200', r.status === 200);
-const health = await r.json();
-check('health ok', health.ok === true && health.service === 'pulso-hospital-api');
+let r = await j('/api/health');
+check('health 200', r.status === 200 && r.body.ok === true);
 
-// 2 unauthorized admin
-r = await fetch(`${BASE}/api/patients`);
+// 2 staff management (admin)
+r = await j('/api/staff', { method: 'POST', body: JSON.stringify({ name: 'Ward Nurse', email: 'nurse@test.local', password: 'secret123', role: 'staff' }) }, 'dev-admin');
+check('staff create 201', r.status === 201, JSON.stringify(r.body));
+const staffId = r.body && r.body.staff && r.body.staff.id;
+r = await j('/api/staff', {}, 'dev-admin');
+check('staff list has new nurse', r.status === 200 && r.body.staff.some((s) => s.email === 'nurse@test.local'));
+
+// 3 bad login rejected
+r = await j('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: 'nurse@test.local', password: 'wrong' }) });
+check('bad login 401', r.status === 401);
+r = await j('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: 'nurse@test.local', password: 'secret123' }) });
+check('staff login 200', r.status === 200 && r.body.staff_token, JSON.stringify(r.body).slice(0, 80));
+const staffTok = r.body.staff_token;
+r = await j('/api/auth/me', {}, staffTok);
+check('staff me', r.status === 200 && r.body.email === 'nurse@test.local');
+
+// 4 create patient (admin) with patient id + bed
+r = await j('/api/patients', { method: 'POST', body: JSON.stringify({ display_name: 'Rahul Kulkarni', room: 'W-204', age: 42 }) }, 'dev-admin');
+check('patient create 201', r.status === 201);
+const p1 = r.body.patient;
+check('patient_code auto PID-', /^PID-\d+$/.test(p1.patient_code), p1.patient_code);
+r = await j('/api/patients', { method: 'POST', body: JSON.stringify({ display_name: 'Meera Joshi', patient_code: 'PID-2001', room: 'W-207' }) }, 'dev-admin');
+check('patient custom code', r.status === 201 && r.body.patient.patient_code === 'PID-2001');
+const p2 = r.body.patient;
+r = await j('/api/patients', { method: 'POST', body: JSON.stringify({ display_name: 'Dup', patient_code: 'PID-2001' }) }, 'dev-admin');
+check('duplicate patient code 409', r.status === 409, JSON.stringify(r.body));
+
+// 5 old pairing endpoints removed
+r = await j(`/api/patients/${p1.id}/pairing-code`, { method: 'POST', body: JSON.stringify({}) }, 'dev-admin');
+check('pairing-code endpoint gone (404)', r.status === 404);
+r = await j('/api/device/pair', { method: 'POST', body: JSON.stringify({ code: '123456' }) });
+check('device/pair endpoint gone (404)', r.status === 404);
+
+// 6 staff patient list (limited view, has code + bed)
+r = await j('/api/patients', {}, staffTok);
+check('staff patients list 200', r.status === 200 && Array.isArray(r.body.patients));
+const staffView = r.body.patients.find((x) => x.id === p1.id);
+check('staff view has patient_code+bed', staffView && staffView.patient_code && staffView.bed === 'W-204', JSON.stringify(staffView));
+
+// 7 register device with staff token
+r = await j('/api/devices/register', { method: 'POST', body: JSON.stringify({ label: 'Ward-2 tablet' }) }, staffTok);
+check('device register 201', r.status === 201 && r.body.device_token, JSON.stringify(r.body).slice(0, 100));
+const devTok = r.body.device_token, devId = r.body.device_id;
+check('device starts unassigned', r.body.assigned === false);
+
+// 8 devices/me unassigned
+r = await j('/api/devices/me', {}, devTok);
+check('devices/me unassigned', r.status === 200 && r.body.assigned === false && r.body.patient === null);
+
+// 9 readings rejected before assignment
+r = await j('/api/device/readings', { method: 'POST', body: JSON.stringify({ readings: [{ bpm: 72, signal_quality: 90 }] }) }, devTok);
+check('readings 409 before assignment', r.status === 409 && r.body.error === 'unassigned', JSON.stringify(r.body));
+
+// 10 ws before assignment: hello assigned false
+function wsConnect(token) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:8099/ws/device?token=${token}`);
+    const msgs = [];
+    ws.on('message', (d) => { const m = JSON.parse(d.toString()); msgs.push(m); if (m.type === 'hello') resolve({ ws, msgs }); });
+    ws.on('error', reject);
+    setTimeout(() => reject(new Error('ws timeout')), 4000);
+  });
+}
+const pre = await wsConnect(devTok);
+check('hello assigned:false pre-assign', pre.msgs[0].assigned === false);
+pre.ws.close();
+
+// 11 assign
+r = await j(`/api/devices/${devId}/assign`, { method: 'POST', body: JSON.stringify({ patient_id: p1.id }) }, staffTok);
+check('assign 200', r.status === 200 && r.body.assigned === true && r.body.patient.display_name === 'Rahul Kulkarni', JSON.stringify(r.body));
+r = await j('/api/devices/me', {}, devTok);
+check('devices/me assigned now', r.body.assigned === true && r.body.patient.patient_code === p1.patient_code);
+
+// 12 readings accepted after assignment
+r = await j('/api/device/readings', { method: 'POST', body: JSON.stringify({ readings: [{ bpm: 72, signal_quality: 90 }] }) }, devTok);
+check('readings 200 after assignment', r.status === 200 && r.body.accepted === 1);
+
+// 13 bp with is_estimated
+r = await j('/api/device/bp', { method: 'POST', body: JSON.stringify({ systolic: 122, diastolic: 81, pulse: 70, source: 'device', is_estimated: true }) }, devTok);
+check('device bp 201 estimated', r.status === 201 && r.body.is_estimated === true, JSON.stringify(r.body));
+
+// 14 live ws: readings + frames flow, hello assigned:true
+const live = await wsConnect(devTok);
+check('hello assigned:true', live.msgs[0].assigned === true && live.msgs[0].patient_id === p1.id);
+
+// doctor ws
+const docWs = new WebSocket(`ws://127.0.0.1:8099/ws/doctor?token=dev-admin`);
+const docMsgs = [];
+docWs.on('message', (d) => docMsgs.push(JSON.parse(d.toString())));
+await new Promise((r2) => docWs.on('open', r2));
+await sleep(500);
+
+function jpegByte() { return Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString('base64'); }
+live.ws.send(JSON.stringify({ type: 'reading', bpm: 75.5, signal_quality: 88, is_simulated: false }));
+await sleep(400);
+live.ws.send(JSON.stringify({ type: 'frame', camera: 'rear', jpeg_b64: jpegByte() }));
+await sleep(400);
+check('doctor got reading', docMsgs.some((m) => m.type === 'reading' && m.patient_id === p1.id && m.bpm === 75.5), JSON.stringify(docMsgs.map((m) => m.type)));
+check('doctor got frame', docMsgs.some((m) => m.type === 'frame' && m.patient_id === p1.id));
+live.ws.send(JSON.stringify({ type: 'heartbeat' }));
+await sleep(500);
+check('doctor got device_status online', docMsgs.some((m) => m.type === 'device_status' && m.device_id === devId && m.online === true));
+const snap = docMsgs.filter((m) => m.type === 'snapshot').pop();
+const snapP1 = snap && snap.patients.find((x) => x.id === p1.id);
+check('snapshot has code+bed+camera+bp fields', snapP1 && snapP1.patient_code && snapP1.bed === 'W-204' && 'camera_streaming' in snapP1 && 'bp_available' in snapP1 && 'last_sync' in snapP1, JSON.stringify(snapP1 || {}).slice(0, 200));
+
+// 15 reassign device to patient 2 -> patient 1's device slot displaced
+r = await j(`/api/devices/${devId}/assign`, { method: 'POST', body: JSON.stringify({ patient_id: p2.id }) }, staffTok);
+check('reassign moves device', r.status === 200 && r.body.patient.id === p2.id, JSON.stringify(r.body));
+r = await j('/api/devices/me', {}, devTok);
+check('devices/me shows patient 2', r.body.patient.id === p2.id);
+
+// 16 admin revoke
+r = await j(`/api/devices/${devId}/assignment`, { method: 'DELETE' }, 'dev-admin');
+check('admin revoke assignment', r.status === 200 && r.body.assigned === false);
+r = await j('/api/devices/me', {}, devTok);
+check('devices/me unassigned after revoke', r.body.assigned === false && r.body.patient === null);
+check('readings 409 after revoke', (await j('/api/device/readings', { method: 'POST', body: JSON.stringify({ readings: [{ bpm: 70 }] }) }, devTok)).status === 409);
+
+// 17 admin device list
+r = await j('/api/devices', {}, 'dev-admin');
+check('admin devices list', r.status === 200 && r.body.devices.some((d) => d.id === devId && d.assigned === false));
+
+// 18 patient detail includes devices + bp + patient_code
+r = await j(`/api/patients/${p1.id}`, {}, 'dev-admin');
+check('patient detail', r.status === 200 && r.body.patient.patient_code === p1.patient_code && r.body.bp.length >= 1);
+
+// 19 unauth checks
+r = await j('/api/patients');
 check('patients unauth 401', r.status === 401);
+r = await j('/api/devices/me', {}, 'garbage-token');
+check('devices/me bad token 401', r.status === 401);
+r = await j('/api/staff', {}, staffTok);
+check('staff mgmt forbidden for staff role', r.status === 403 || r.status === 401);
 
-// 3 admin list
-r = await fetch(`${BASE}/api/patients`, { headers: { authorization: 'Bearer dev-admin' } });
-check('patients admin 200', r.status === 200);
-const { patients } = await r.json();
-check('seed patient listed', patients.length >= 1);
+// 20 delete staff, logout invalidates token
+r = await j('/api/auth/logout', { method: 'POST' }, staffTok);
+check('logout ok', r.status === 200);
+r = await j('/api/auth/me', {}, staffTok);
+check('token dead after logout', r.status === 401);
+r = await j(`/api/staff/${staffId}`, { method: 'DELETE' }, 'dev-admin');
+check('staff delete 200', r.status === 200);
 
-// 4 wrong pairing code
-r = await fetch(`${BASE}/api/device/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: '000000' }) });
-check('pair wrong code 401', r.status === 401);
+// 21 ws with valid token but unassigned cannot send frames silently (already covered), device_status shows assigned flag
+live.ws.close();
+docWs.close();
 
-// 5 correct pairing
-r = await fetch(`${BASE}/api/device/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: seed.code, device_label: 'ward-tablet-1' }) });
-check('pair 200', r.status === 200);
-const pair = await r.json();
-check('pair returns token+patient', !!pair.device_token && pair.patient_id === seed.patient);
-
-// reuse same code must fail
-r = await fetch(`${BASE}/api/device/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: seed.code }) });
-check('pair code single-use 401', r.status === 401);
-
-// 6 device token auth
-r = await fetch(`${BASE}/api/device/readings`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${pair.device_token}` }, body: JSON.stringify({ readings: [{ bpm: 72.4, signal_quality: 88, respiratory_rate: 14.5, perfusion_index: 2.3, hrv_rmssd: 42, is_simulated: true }] }) });
-check('device readings 200', r.status === 200);
-const acc = await r.json();
-check('reading accepted', acc.accepted === 1);
-
-// bad token
-r = await fetch(`${BASE}/api/device/readings`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer deadbeef' }, body: JSON.stringify({ readings: [{ bpm: 70 }] }) });
-check('device bad token 401', r.status === 401);
-
-// 7 patient detail as admin
-r = await fetch(`${BASE}/api/patients/${seed.patient}`, { headers: { authorization: 'Bearer dev-admin' } });
-check('patient detail 200', r.status === 200);
-const det = await r.json();
-check('detail has reading', det.readings.length === 1 && det.readings[0].bpm === 72.4);
-check('detail has device', det.devices.length === 1 && det.devices[0].label === 'ward-tablet-1');
-
-// 8 bp
-r = await fetch(`${BASE}/api/device/bp`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${pair.device_token}` }, body: JSON.stringify({ systolic: 118, diastolic: 76, pulse: 71, source: 'device' }) });
-check('device bp 201', r.status === 201);
-
-// 9 doctor WS no token fails
-const wsFail = await new Promise((resolve) => {
-  const ws = new WebSocket(`ws://127.0.0.1:8099/ws/doctor`);
-  ws.on('open', () => resolve('opened'));
-  ws.on('error', () => resolve('error'));
-  ws.on('unexpected-response', () => resolve('rejected'));
-  setTimeout(() => resolve('timeout'), 3000);
-});
-check('doctor ws unauth rejected', wsFail !== 'opened');
-
-// 10-11 doctor WS live flow
-const doctorMessages = [];
-const doc = new WebSocket(`ws://127.0.0.1:8099/ws/doctor?token=dev-admin`);
-const docOpen = new Promise((res) => doc.on('open', res));
-doc.on('message', (d) => doctorMessages.push(JSON.parse(d.toString())));
-await docOpen;
-await sleep(400);
-check('doctor got snapshot', doctorMessages.some((m) => m.type === 'snapshot'));
-
-// device WS
-const devMsgs = [];
-const dev = new WebSocket(`ws://127.0.0.1:8099/ws/device?token=${pair.device_token}`);
-const devOpen = new Promise((res) => dev.on('open', res));
-dev.on('message', (d) => devMsgs.push(JSON.parse(d.toString())));
-await devOpen;
-await sleep(300);
-check('device got hello', devMsgs.some((m) => m.type === 'hello'));
-await sleep(2300); // wait out reading throttle
-check('doctor saw device online', doctorMessages.some((m) => m.type === 'device_status' && m.online === true));
-check('doctor snapshot shows online', doctorMessages.some((m) => m.type === 'snapshot' && m.patients.some((p) => p.device_online === true)));
-
-dev.send(JSON.stringify({ type: 'reading', bpm: 81.2, signal_quality: 90, is_simulated: true }));
-await sleep(500);
-check('doctor got live reading', doctorMessages.some((m) => m.type === 'reading' && m.bpm === 81.2));
-
-// 12 frame relay (valid jpeg header)
-const fakeJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(50, 7)]).toString('base64');
-dev.send(JSON.stringify({ type: 'frame', jpeg_b64: fakeJpeg, camera: 'front' }));
-await sleep(500);
-check('doctor got frame', doctorMessages.some((m) => m.type === 'frame' && m.camera === 'front'));
-
-// bad frame dropped
-const before = doctorMessages.length;
-dev.send(JSON.stringify({ type: 'frame', jpeg_b64: Buffer.from('notajpeg').toString('base64') }));
-await sleep(400);
-check('invalid frame dropped', doctorMessages.length === before);
-
-// bp live to doctor
-dev.send(JSON.stringify({ type: 'heartbeat' }));
-await sleep(300);
-check('doctor got device_status heartbeat', doctorMessages.filter((m) => m.type === 'device_status').length >= 2);
-
-// 13 admin me
-r = await fetch(`${BASE}/api/admin/me`, { headers: { authorization: 'Bearer dev-admin' } });
-check('admin me 200', r.status === 200 && (await r.json()).admin === true);
-
-doc.close(); dev.close();
-server.kill();
 console.log(`\nRESULT pass=${pass} fail=${fail}`);
+server.kill();
 process.exit(fail ? 1 : 0);

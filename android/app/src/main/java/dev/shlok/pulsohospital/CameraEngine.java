@@ -83,6 +83,7 @@ public class CameraEngine {
     public void setWantJpeg(boolean want) { wantJpeg = want; }
     public String cameraName() { return lensFacing == CameraCharacteristics.LENS_FACING_FRONT ? "front" : "rear"; }
     public float latestBpm() { return ppg.lastBpm(); }
+    public BpEstimator.Features latestFeatures() { return ppg.features(); }
     public float latestQuality() { return ppg.quality(); }
 
     private void closeOnly() {

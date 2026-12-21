@@ -1,5 +1,6 @@
 // Pulso Hospital Monitoring - data layer
 // Postgres in production; isolated in-memory store when DATABASE_URL is absent (local dev only).
+// v2: staff accounts + tokens, tablet self-registration + assignment (pairing codes removed).
 import pg from 'pg';
 import crypto from 'crypto';
 
@@ -22,30 +23,47 @@ const mem = {
   devices: new Map(),
   readings: [],
   bp: [],
+  staffUsers: new Map(),
+  staffTokens: new Map(),
   seq: 1,
 };
 const memId = (p) => p + '-' + crypto.randomUUID();
 
 export const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
-function patientRow(p) {
-  return p; // already plain object
-}
 function deviceRow(d) {
   const { token_hash, ...rest } = d;
   return rest;
 }
 
 // ---- patients ----
-export async function createPatient({ display_name, room, age, notes }) {
+export async function nextPatientCode() {
   if (memoryMode) {
-    const p = { id: memId('pat'), display_name, room: room || null, age: age || null, notes: notes || null, created_at: new Date().toISOString() };
+    let max = 1000;
+    for (const p of mem.patients.values()) {
+      const m = /^PID-(\d+)$/.exec(p.patient_code || '');
+      if (m) max = Math.max(max, Number(m[1]));
+    }
+    return 'PID-' + (max + 1);
+  }
+  const r = await pool.query(
+    "select coalesce(max(substring(patient_code from 5)::int), 1000) + 1 as next from patients where patient_code ~ '^PID-[0-9]+$'");
+  return 'PID-' + (r.rows[0].next || 1001);
+}
+
+export async function createPatient({ display_name, patient_code, room, age, notes }) {
+  const code = patient_code && patient_code.trim() ? patient_code.trim().slice(0, 24) : await nextPatientCode();
+  if (memoryMode) {
+    for (const p of mem.patients.values()) {
+      if (p.patient_code && p.patient_code === code) { const e = new Error('duplicate patient_code'); e.code = '23505'; throw e; }
+    }
+    const p = { id: memId('pat'), display_name, patient_code: code, room: room || null, age: age || null, notes: notes || null, created_at: new Date().toISOString() };
     mem.patients.set(p.id, p);
     return p;
   }
   const r = await pool.query(
-    'insert into patients (display_name, room, age, notes) values ($1,$2,$3,$4) returning *',
-    [display_name, room || null, age || null, notes || null]);
+    'insert into patients (display_name, patient_code, room, age, notes) values ($1,$2,$3,$4,$5) returning *',
+    [display_name, code, room || null, age || null, notes || null]);
   return r.rows[0];
 }
 
@@ -83,38 +101,97 @@ export async function listPatients() {
   return r.rows;
 }
 
-// ---- devices / pairing ----
-export async function createPairingCode(patientId, label) {
-  const code = String(Math.floor(100000 + Math.random() * 900000));
-  const expires = new Date(Date.now() + 15 * 60 * 1000);
+// ---- staff accounts ----
+export async function createStaffUser({ name, email, password, role }) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  const password_hash = salt + ':' + hash;
   if (memoryMode) {
-    const d = { id: memId('dev'), patient_id: patientId, label: label || null, token_hash: null, pairing_code: code, pairing_expires_at: expires.toISOString(), claimed: false, created_at: new Date().toISOString(), last_seen_at: null };
-    mem.devices.set(d.id, d);
-    return { id: d.id, code, expires_at: expires.toISOString() };
+    const u = { id: memId('staff'), name, email: email.toLowerCase(), role: role === 'admin' ? 'admin' : 'staff', password_hash, created_at: new Date().toISOString() };
+    mem.staffUsers.set(u.id, u);
+    return { id: u.id, name: u.name, email: u.email, role: u.role, created_at: u.created_at };
   }
   const r = await pool.query(
-    'insert into devices (patient_id, label, pairing_code, pairing_expires_at) values ($1,$2,$3,$4) returning id, pairing_code, pairing_expires_at',
-    [patientId, label || null, code, expires]);
-  const row = r.rows[0];
-  return { id: row.id, code: row.pairing_code, expires_at: row.pairing_expires_at };
+    'insert into staff_users (name, email, password_hash, role) values ($1,$2,$3,$4) returning id, name, email, role, created_at',
+    [name, email.toLowerCase(), password_hash, role === 'admin' ? 'admin' : 'staff']);
+  return r.rows[0];
 }
 
-export async function claimPairingCode(code, deviceLabel) {
-  const now = new Date();
+export async function getStaffByEmail(email) {
   if (memoryMode) {
-    for (const d of mem.devices.values()) {
-      if (d.pairing_code === code && !d.claimed && d.pairing_expires_at && new Date(d.pairing_expires_at) > now) {
-        d.claimed = true;
-        if (deviceLabel) d.label = deviceLabel;
-        return d;
-      }
-    }
+    for (const u of mem.staffUsers.values()) if (u.email === String(email).toLowerCase()) return u;
     return null;
   }
-  const r = await pool.query(
-    'update devices set claimed = true, label = coalesce($2, label) where pairing_code = $1 and claimed = false and pairing_expires_at > now() returning *',
-    [code, deviceLabel || null]);
+  const r = await pool.query('select * from staff_users where email = $1', [String(email).toLowerCase()]);
   return r.rows[0] || null;
+}
+
+export async function listStaffUsers() {
+  if (memoryMode) return [...mem.staffUsers.values()].map(({ password_hash, ...u }) => u).sort((a, b) => a.created_at < b.created_at ? -1 : 1);
+  const r = await pool.query('select id, name, email, role, created_at from staff_users order by created_at asc');
+  return r.rows;
+}
+
+export async function deleteStaffUser(id) {
+  if (memoryMode) {
+    const had = mem.staffUsers.delete(id);
+    for (const [t, tok] of mem.staffTokens) if (tok.user_id === id) mem.staffTokens.delete(t);
+    return had;
+  }
+  await pool.query('delete from staff_tokens where user_id = $1', [id]);
+  const r = await pool.query('delete from staff_users where id = $1 returning id', [id]);
+  return r.rowCount > 0;
+}
+
+export function verifyStaffPassword(user, password) {
+  try {
+    const [salt, hash] = String(user.password_hash).split(':');
+    const test = crypto.scryptSync(password, salt, 64);
+    return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), test);
+  } catch { return false; }
+}
+
+export async function createStaffToken(userId, days = 30) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expires = new Date(Date.now() + days * 86400 * 1000);
+  if (memoryMode) {
+    mem.staffTokens.set(sha256(token), { user_id: userId, token_hash: sha256(token), expires_at: expires.toISOString(), created_at: new Date().toISOString() });
+    return { token, expires_at: expires.toISOString() };
+  }
+  await pool.query('insert into staff_tokens (user_id, token_hash, expires_at) values ($1,$2,$3)', [userId, sha256(token), expires]);
+  return { token, expires_at: expires.toISOString() };
+}
+
+export async function getStaffByTokenHash(tokenHash) {
+  const now = new Date();
+  if (memoryMode) {
+    const tok = mem.staffTokens.get(tokenHash);
+    if (!tok || new Date(tok.expires_at) < now) return null;
+    const u = mem.staffUsers.get(tok.user_id);
+    return u ? { id: u.id, name: u.name, email: u.email, role: u.role } : null;
+  }
+  const r = await pool.query(
+    `select u.id, u.name, u.email, u.role from staff_tokens t join staff_users u on u.id = t.user_id
+     where t.token_hash = $1 and t.expires_at > now()`, [tokenHash]);
+  return r.rows[0] || null;
+}
+
+export async function deleteStaffToken(tokenHash) {
+  if (memoryMode) return mem.staffTokens.delete(tokenHash);
+  const r = await pool.query('delete from staff_tokens where token_hash = $1 returning id', [tokenHash]);
+  return r.rowCount > 0;
+}
+
+// ---- devices: registered by staff, assigned to one patient at a time ----
+export async function createDevice(label) {
+  if (memoryMode) {
+    const d = { id: memId('dev'), patient_id: null, label: label || null, token_hash: null, created_at: new Date().toISOString(), last_seen_at: null, assigned_at: null };
+    mem.devices.set(d.id, d);
+    return d;
+  }
+  const r = await pool.query(
+    'insert into devices (patient_id, label) values (null, $1) returning *', [label || null]);
+  return r.rows[0];
 }
 
 export async function setDeviceToken(deviceId, tokenHash) {
@@ -137,11 +214,52 @@ export async function getDeviceByTokenHash(tokenHash) {
   return r.rows[0] || null;
 }
 
+/** Assign device -> patient. A device monitors exactly one patient; the patient's
+ *  previous device (if any) is unassigned. Returns { device, displaced } */
+export async function assignDevice(deviceId, patientId) {
+  const displaced = await listDevices(patientId).then((devs) => devs.find((d) => d.id !== deviceId) || null);
+  if (displaced) await unassignDevice(displaced.id, false);
+  const at = new Date().toISOString();
+  if (memoryMode) {
+    const d = mem.devices.get(deviceId);
+    if (!d) return null;
+    d.patient_id = patientId;
+    d.assigned_at = at;
+    return { device: deviceRow(d), displaced: displaced ? displaced.id : null };
+  }
+  const r = await pool.query('update devices set patient_id = $2, assigned_at = $3 where id = $1 returning *', [deviceId, patientId, at]);
+  if (!r.rows[0]) return null;
+  return { device: r.rows[0], displaced: displaced ? displaced.id : null };
+}
+
+export async function unassignDevice(deviceId, clearToken = true) {
+  if (memoryMode) {
+    const d = mem.devices.get(deviceId);
+    if (!d) return null;
+    d.patient_id = null;
+    d.assigned_at = null;
+    if (clearToken) d.token_hash = null;
+    return deviceRow(d);
+  }
+  const r = await pool.query(
+    clearToken
+      ? 'update devices set patient_id = null, assigned_at = null, token_hash = null where id = $1 returning *'
+      : 'update devices set patient_id = null, assigned_at = null where id = $1 returning *',
+    [deviceId]);
+  return r.rows[0] || null;
+}
+
 export async function listDevices(patientId) {
   if (memoryMode) {
     return [...mem.devices.values()].filter((d) => d.patient_id === patientId).map(deviceRow);
   }
-  const r = await pool.query('select id, patient_id, label, claimed, created_at, last_seen_at from devices where patient_id = $1 order by created_at asc', [patientId]);
+  const r = await pool.query('select id, patient_id, label, created_at, last_seen_at, assigned_at from devices where patient_id = $1 order by created_at asc', [patientId]);
+  return r.rows;
+}
+
+export async function listAllDevices() {
+  if (memoryMode) return [...mem.devices.values()].map(deviceRow);
+  const r = await pool.query('select id, patient_id, label, created_at, last_seen_at, assigned_at from devices order by created_at asc');
   return r.rows;
 }
 
@@ -160,7 +278,7 @@ export async function getDevice(deviceId) {
     const d = mem.devices.get(deviceId);
     return d ? deviceRow(d) : null;
   }
-  const r = await pool.query('select id, patient_id, label, claimed, created_at, last_seen_at from devices where id = $1', [deviceId]);
+  const r = await pool.query('select id, patient_id, label, created_at, last_seen_at, assigned_at from devices where id = $1', [deviceId]);
   return r.rows[0] || null;
 }
 
@@ -199,13 +317,13 @@ export async function listReadings(patientId, { limit = 200, simulated } = {}) {
 // ---- blood pressure ----
 export async function insertBp(x) {
   if (memoryMode) {
-    const row = { id: mem.seq++, patient_id: x.patient_id, device_id: x.device_id || null, systolic: x.systolic, diastolic: x.diastolic, pulse: x.pulse ?? null, source: x.source || 'manual', is_simulated: !!x.is_simulated, measured_at: new Date().toISOString() };
+    const row = { id: mem.seq++, patient_id: x.patient_id, device_id: x.device_id || null, systolic: x.systolic, diastolic: x.diastolic, pulse: x.pulse ?? null, source: x.source || 'manual', is_estimated: !!x.is_estimated, is_simulated: !!x.is_simulated, measured_at: new Date().toISOString() };
     mem.bp.push(row);
     return row;
   }
   const r = await pool.query(
-    'insert into bp_readings (patient_id, device_id, systolic, diastolic, pulse, source, is_simulated) values ($1,$2,$3,$4,$5,$6,$7) returning *',
-    [x.patient_id, x.device_id || null, x.systolic, x.diastolic, x.pulse ?? null, x.source || 'manual', !!x.is_simulated]);
+    'insert into bp_readings (patient_id, device_id, systolic, diastolic, pulse, source, is_estimated, is_simulated) values ($1,$2,$3,$4,$5,$6,$7,$8) returning *',
+    [x.patient_id, x.device_id || null, x.systolic, x.diastolic, x.pulse ?? null, x.source || 'manual', !!x.is_estimated, !!x.is_simulated]);
   return r.rows[0];
 }
 
@@ -220,13 +338,13 @@ export async function listBp(patientId, limit = 100) {
 
 export async function adminStats() {
   if (memoryMode) {
-    return { total_patients: mem.patients.size, total_devices: mem.devices.size, total_readings: mem.readings.length, total_bp: mem.bp.length };
+    return { total_patients: mem.patients.size, total_devices: mem.devices.size, total_staff: mem.staffUsers.size, total_readings: mem.readings.length, total_bp: mem.bp.length };
   }
-  const r = await pool.query('select (select count(*) from patients) as total_patients, (select count(*) from devices) as total_devices, (select count(*) from readings) as total_readings, (select count(*) from bp_readings) as total_bp');
+  const r = await pool.query('select (select count(*) from patients) as total_patients, (select count(*) from devices) as total_devices, (select count(*) from staff_users) as total_staff, (select count(*) from readings) as total_readings, (select count(*) from bp_readings) as total_bp');
   return r.rows[0];
 }
 
 export async function pruneOldReadings() {
   if (memoryMode) return;
-  try { await pool.query("delete from readings where measured_at < now() - interval '14 days'"); await pool.query("delete from bp_readings where measured_at < now() - interval '90 days'"); } catch { /* best effort */ }
+  try { await pool.query("delete from readings where measured_at < now() - interval '14 days'"); await pool.query("delete from bp_readings where measured_at < now() - interval '90 days'"); await pool.query("delete from staff_tokens where expires_at < now()"); } catch { /* best effort */ }
 }

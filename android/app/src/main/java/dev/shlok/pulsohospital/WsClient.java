@@ -10,11 +10,13 @@ import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 
-/** Device WebSocket with exponential-backoff reconnect. */
+/** Device WebSocket with exponential-backoff reconnect + assignment state. */
 public class WsClient {
     public interface Listener {
         void onOpen();
-        void onHello(long readingIntervalMs, long frameIntervalMs);
+        void onHello(long readingIntervalMs, long frameIntervalMs, boolean assigned);
+        void onAck(boolean assigned);
+        void onUnassigned();
         void onClosed();
         void onSendError(String message);
     }
@@ -47,8 +49,13 @@ public class WsClient {
             @Override public void onMessage(WebSocket webSocket, String text) {
                 try {
                     JSONObject m = new JSONObject(text);
-                    if ("hello".equals(m.optString("type"))) {
-                        listener.onHello(m.optLong("reading_interval_ms", 3000), m.optLong("frame_interval_ms", 1200));
+                    String type = m.optString("type");
+                    if ("hello".equals(type)) {
+                        listener.onHello(m.optLong("reading_interval_ms", 3000), m.optLong("frame_interval_ms", 1200), m.optBoolean("assigned", true));
+                    } else if ("ack".equals(type)) {
+                        listener.onAck(m.optBoolean("assigned", true));
+                    } else if ("error".equals(type) && "unassigned".equals(m.optString("error"))) {
+                        listener.onUnassigned();
                     }
                 } catch (Exception ignored) {}
             }

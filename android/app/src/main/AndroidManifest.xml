@@ -15,8 +15,8 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
-        android:label="Pulso Monitor"
-        android:icon="@android:drawable/sym_def_app_icon"
+        android:label="Pulso Hospital"
+        android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:theme="@style/AppTheme">
         <activity

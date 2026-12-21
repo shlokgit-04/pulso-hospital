@@ -48,6 +48,7 @@ public class MonitorService extends Service {
         public volatile int readingsSent = 0;
         public volatile int framesSent = 0;
         public volatile boolean devMode = false;
+        public volatile boolean assignmentRevoked = false;
     }
     public static final Status status = new Status();
 
@@ -137,7 +138,12 @@ public class MonitorService extends Service {
                 sendNow(heartbeat());
                 if (allowCamera && hasCameraPermission()) startCamera(); else reportCameraDenied();
             }
-            @Override public void onHello(long ri, long fi) { readingInterval = ri; frameInterval = fi; }
+            @Override public void onHello(long ri, long fi, boolean assigned) {
+                readingInterval = ri; frameInterval = fi;
+                if (!assigned) handleUnassigned();
+            }
+            @Override public void onAck(boolean assigned) { if (!assigned) handleUnassigned(); }
+            @Override public void onUnassigned() { handleUnassigned(); }
             @Override public void onClosed() { status.wsState = "offline"; }
             @Override public void onSendError(String m) { Log.w(TAG, "ws send: " + m); }
         });
@@ -244,6 +250,25 @@ public class MonitorService extends Service {
         status.cameraStreaming = false;
         status.cameraError = "camera permission not granted";
         sendNow(cameraState("none", false));
+    }
+
+    /** Assignment revoked or removed on the server: stop everything, hand the tablet back to patient selection. */
+    private void handleUnassigned() {
+        status.wsState = "unassigned";
+        status.assignmentRevoked = true;
+        status.cameraStreaming = false;
+        status.camera = "none";
+        try { if (camera != null) { camera.stop(); camera = null; staticCamera = null; } } catch (Exception ignored) {}
+        if (workerHandler != null) workerHandler.removeCallbacksAndMessages(null);
+        Prefs.clearPatient(this);
+        stopSelf();
+    }
+
+    /** Experimental camera BP estimate from the live PPG stream (null when unavailable). */
+    public static BpEstimator.Result currentBpEstimate() {
+        CameraEngine cam = staticCamera;
+        if (cam == null) return null;
+        return BpEstimator.estimate(cam.latestFeatures());
     }
 
     /** Called by the UI to switch front/rear. */
