@@ -256,11 +256,18 @@
       <div class="grid" style="gap:10px">
         <div class="field"><label>Name</label><input id="s-name" placeholder="e.g. Ward Nurse"></div>
         <div class="field"><label>Email</label><input id="s-email" placeholder="staff@hospital.com"></div>
-        <div class="field"><label>Password (min 6 characters)</label><input id="s-pass" type="password"></div>
+        <div class="field"><label>Password (min 6 characters)</label><div class="row" style="gap:8px"><input id="s-pass" type="password"><button class="sec" id="s-gen" type="button">Generate</button></div><div class="muted" id="s-gen-note" style="display:none;font-size:12px;margin-top:4px">Auto-generated. Copy it now and hand it to the staff member; it is shown only here.</div></div>
         <div class="field"><label>Role</label><select id="s-role"><option value="staff">Staff (can sign in on tablets)</option><option value="admin">Admin</option></select></div>
         <div class="row" style="justify-content:flex-end"><button class="sec" id="m-cancel">Cancel</button><button id="m-save">Create account</button></div>
       </div>`);
     document.getElementById('m-cancel').onclick = closeModal;
+    document.getElementById('s-gen').onclick = () => {
+      const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
+      const pass = Array.from(crypto.getRandomValues(new Uint8Array(12))).map((b) => chars[b % chars.length]).join('');
+      const el = document.getElementById('s-pass');
+      el.value = pass; el.type = 'text';
+      document.getElementById('s-gen-note').style.display = 'block';
+    };
     document.getElementById('m-save').onclick = async () => {
       const body = {
         name: document.getElementById('s-name').value,
