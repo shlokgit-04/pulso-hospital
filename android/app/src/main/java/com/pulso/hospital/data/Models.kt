@@ -62,6 +62,14 @@ data class BpReading(
     val timestampMs: Long
 )
 
+data class AppUpdateInfo(
+    val versionName: String,
+    val apkUrl: String,
+    val sha256Hex: String?,
+    val sizeBytes: Long,
+    val releaseNotes: String
+)
+
 data class LiveMonitoringUiState(
     val mode: MonitoringMode = MonitoringMode.IDLE,
     val activeCamera: String = "none", // "rear", "front", "none"
@@ -70,6 +78,12 @@ data class LiveMonitoringUiState(
     val torchElapsedSeconds: Int = 0,
     val torchThermalPaused: Boolean = false,
     val cameraStreaming: Boolean = false,
+    val doctorCameraActive: Boolean = false,
+    val doctorHeartbeatActive: Boolean = false,
+    val patientSelfTestActive: Boolean = false,
+    val patientMoodActive: Boolean = false,
+    val doctorWatching: Boolean = false,
+    val resourceNote: String? = null,
     val wsConnected: Boolean = false,
     val webrtcConnected: Boolean = false,
     val monitoringRevoked: Boolean = false,
@@ -87,6 +101,7 @@ data class LiveMonitoringUiState(
     val detectedPulses: Int = 0,
     val dominantChannel: String? = null,
     val fps: Double = 0.0,
+    val streamFps: Double = 0.0,
     val waveform: List<Float> = emptyList(),
     val warningMessage: String? = null,
     val latestBp: BpReading? = null,

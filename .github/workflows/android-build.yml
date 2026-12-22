@@ -39,47 +39,67 @@ jobs:
         with:
           packages: 'platforms;android-35 build-tools;35.0.0'
 
-      - name: Run PPG & BP parity unit tests
+      - name: Decode persistent release keystore (if configured in secrets)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > app/release.jks
+            echo "KEYSTORE_PATH=$(pwd)/app/release.jks" >> "$GITHUB_ENV"
+            echo "Using persistent release keystore for seamless in-place updates."
+          else
+            echo "No KEYSTORE_B64 secret configured; using default debug signing key."
+          fi
+
+      - name: Run PPG, BP & Auto-Update unit tests
         run: gradle testDebugUnitTest --no-daemon --stacktrace
 
-      - name: Build installable Android APK (release + debug)
-        run: gradle assembleRelease assembleDebug --no-daemon --stacktrace
+      - name: Build installable Android APK (release)
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: Prepare named APK artifact
         run: |
           mkdir -p ../release-assets
-          cp app/build/outputs/apk/release/app-release.apk ../release-assets/pulso-hospital-v1.0.0.apk
-          ls -lh ../release-assets/pulso-hospital-v1.0.0.apk
+          cp app/build/outputs/apk/release/app-release.apk ../release-assets/pulso-hospital-v2.0.0.apk
+          ls -lh ../release-assets/pulso-hospital-v2.0.0.apk
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pulso-hospital-apk
-          path: release-assets/pulso-hospital-v1.0.0.apk
+          name: pulso-hospital-apk-v2.0.0
+          path: release-assets/pulso-hospital-v2.0.0.apk
           retention-days: 90
 
       - name: Upload unit test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: android-unit-test-results
+          name: android-unit-test-results-v2.0.0
           path: android/app/build/reports/tests/testDebugUnitTest/
           retention-days: 30
 
-      - name: Publish GitHub Release with direct APK download
+      - name: Publish GitHub Release v2.0.0 with direct APK download
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Pulso Hospital Edition v1.0.0
+          tag_name: v2.0.0
+          name: Pulso Hospital Edition v2.0.0
           body: |
-            Native Android Kotlin APK for **Pulso Hospital Edition** (red & white original Pulso experience, optical PPG heartbeat detection, experimental optical BP + cuff entry, experimental on-device ML Kit expression screening with guardian consent, and native foreground service WebRTC camera streaming with remote front/rear switching).
+            Major performance & clinical workflow release for **Pulso Hospital Edition**:
+            - **Fixed live camera lag:** Direct zero-Bitmap `YUV_420_888` -> WebRTC I420 frame capture (480x360, adaptive 150–650 kbps bitrate, 24 FPS max, hardware H.264/VP8 encoding, `MAINTAIN_FRAMERATE`, ICE buffering, zero idle encoding, offloaded 3 FPS JPEG fallback).
+            - **Full-screen doctor camera monitor:** Clicking a patient opens full-screen live video immediately with zero heartbeat clutter.
+            - **Separate independent controls:** Camera ON/OFF, Front/Rear, Rotate CW/CCW, Flip H/V (zero-restart display transforms) separated cleanly from Heartbeat ON/OFF.
+            - **Small patient-side PPG camera preview:** Compact 128×96dp shared CameraX lens preview during fingertip PPG with finger guide, camera/flash status, and SQI.
+            - **Independent patient self-test Start/Stop controls:** Stopping self-test never interrupts an active doctor monitoring session.
+            - **Built-in SHA-256 verified auto-update checker** (`AppUpdateManager.kt`) + persistent release keystore CI support (`KEYSTORE_B64`).
 
             **Production Endpoints (compiled in):**
             - Backend API: `https://qjmtuhnhrrdzshzkaowi.supabase.co/functions/v1/pulso-hospital-api`
             - Realtime Relay: `wss://pulso-hospital-relay.vaneshlok04.workers.dev`
-            - Doctor Admin Dashboard: `https://pulso-hospital-admin.netlify.app`
-
-            *Note: Signed with CI release/debug key so it installs directly on Android 8.0–16 tablets after allowing "Install unknown apps".*
-          files: release-assets/pulso-hospital-v1.0.0.apk
+            - Doctor Admin Website: `https://pulso-hospital-admin.netlify.app`
+          files: release-assets/pulso-hospital-v2.0.0.apk
           make_latest: 'true'

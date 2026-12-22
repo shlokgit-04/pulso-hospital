@@ -1,8 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 
 const API_BASE = "https://qjmtuhnhrrdzshzkaowi.supabase.co/functions/v1/pulso-hospital-api";
-const FRAME_MAX_B64 = 500_000;
-const FRAME_MIN_INTERVAL_MS = 850;
+const FRAME_MAX_B64 = 180_000;
+const FRAME_MIN_INTERVAL_MS = 280; // ~3 FPS max smooth fallback when WebRTC unavailable
 const ALLOWED_ORIGINS = new Set([
   "https://pulso-hospital-admin.netlify.app",
   "https://pulso-monitor.netlify.app",
@@ -37,6 +37,21 @@ function isJpegBase64(b64) {
   }
 }
 
+const DOCTOR_COMMANDS = new Set([
+  "camera_on",
+  "camera_off",
+  "camera_switch",
+  "heartbeat_start",
+  "heartbeat_stop",
+  "webrtc_watch",
+  "webrtc_answer",
+  "webrtc_ice",
+  "webrtc_close",
+  "revoke_monitoring",
+  "request_status",
+  "request_snapshot",
+]);
+
 export class HospitalRelay extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -44,31 +59,21 @@ export class HospitalRelay extends DurableObject {
   }
 
   getMeta(ws) {
-    try {
-      return ws.deserializeAttachment() || null;
-    } catch {
-      return null;
-    }
+    try { return ws.deserializeAttachment() || null; } catch { return null; }
   }
 
   setMeta(ws, meta) {
-    try {
-      ws.serializeAttachment(meta);
-    } catch {
-      // ignore
-    }
+    try { ws.serializeAttachment(meta); } catch {}
   }
 
-  allSockets() {
-    return this.ctx.getWebSockets();
-  }
+  allSockets() { return this.ctx.getWebSockets(); }
 
   broadcastDoctors(msg) {
     const payload = JSON.stringify(msg);
     for (const ws of this.allSockets()) {
       const m = this.getMeta(ws);
       if (m && m.role === "doctor") {
-        try { ws.send(payload); } catch { /* ignore stale socket */ }
+        try { ws.send(payload); } catch {}
       }
     }
   }
@@ -79,10 +84,19 @@ export class HospitalRelay extends DurableObject {
     for (const ws of this.allSockets()) {
       const m = this.getMeta(ws);
       if (m && m.role === "device" && m.patient_id === patientId) {
-        try { ws.send(payload); sent++; } catch { /* ignore */ }
+        try { ws.send(payload); sent++; } catch {}
       }
     }
     return sent;
+  }
+
+  countWatchers(patientId) {
+    let n = 0;
+    for (const ws of this.allSockets()) {
+      const m = this.getMeta(ws);
+      if (m && m.role === "doctor" && m.watching_patient_id === patientId) n++;
+    }
+    return n;
   }
 
   buildPresenceSnapshot() {
@@ -93,9 +107,13 @@ export class HospitalRelay extends DurableObject {
         devices.push({
           device_id: m.device_id,
           patient_id: m.patient_id,
-          active_camera: m.active_camera || "rear",
+          active_camera: m.active_camera || "none",
           monitoring_mode: m.monitoring_mode || "idle",
           monitoring_active: !!m.monitoring_active,
+          doctor_camera_active: !!m.doctor_camera_active,
+          doctor_heartbeat_active: !!m.doctor_heartbeat_active,
+          patient_selftest_active: !!m.patient_selftest_active,
+          app_version: m.app_version || null,
           has_front_camera: m.has_front_camera !== false,
           has_rear_camera: m.has_rear_camera !== false,
           has_torch: m.has_torch !== false,
@@ -109,13 +127,11 @@ export class HospitalRelay extends DurableObject {
   }
 
   async fetch(request) {
-    const url = new URL(request.url);
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response(JSON.stringify(this.buildPresenceSnapshot()), {
         headers: { "Content-Type": "application/json" },
       });
     }
-
     const role = request.headers.get("x-pulso-role");
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -125,9 +141,13 @@ export class HospitalRelay extends DurableObject {
         role: "device",
         patient_id: request.headers.get("x-pulso-patient-id"),
         device_id: request.headers.get("x-pulso-device-id"),
-        active_camera: request.headers.get("x-pulso-camera") || "rear",
+        active_camera: request.headers.get("x-pulso-camera") || "none",
         monitoring_mode: request.headers.get("x-pulso-mode") || "idle",
         monitoring_active: request.headers.get("x-pulso-active") === "true",
+        doctor_camera_active: false,
+        doctor_heartbeat_active: false,
+        patient_selftest_active: false,
+        app_version: request.headers.get("x-pulso-app-version") || null,
         has_front_camera: request.headers.get("x-pulso-front") !== "false",
         has_rear_camera: request.headers.get("x-pulso-rear") !== "false",
         has_torch: request.headers.get("x-pulso-torch") !== "false",
@@ -135,12 +155,14 @@ export class HospitalRelay extends DurableObject {
         last_seen_ms: Date.now(),
         last_frame_ms: 0,
       };
-      this.ctx.acceptWebSocket(server, ["device", `p:${meta.patient_id}`]);
+      this.ctx.acceptWebSocket(server, ["device", "p:" + meta.patient_id]);
       this.setMeta(server, meta);
+      const watchers = this.countWatchers(meta.patient_id);
       server.send(JSON.stringify({
         type: "hello",
         patient_id: meta.patient_id,
         device_id: meta.device_id,
+        watchers,
         server_time: new Date().toISOString(),
       }));
       this.broadcastDoctors({
@@ -151,6 +173,10 @@ export class HospitalRelay extends DurableObject {
         active_camera: meta.active_camera,
         monitoring_mode: meta.monitoring_mode,
         monitoring_active: meta.monitoring_active,
+        doctor_camera_active: meta.doctor_camera_active,
+        doctor_heartbeat_active: meta.doctor_heartbeat_active,
+        patient_selftest_active: meta.patient_selftest_active,
+        app_version: meta.app_version,
         concurrent_cameras: meta.concurrent_cameras,
         has_front_camera: meta.has_front_camera,
         has_rear_camera: meta.has_rear_camera,
@@ -162,6 +188,7 @@ export class HospitalRelay extends DurableObject {
         role: "doctor",
         user_id: request.headers.get("x-pulso-user-id"),
         email: request.headers.get("x-pulso-email"),
+        watching_patient_id: null,
         connected_at: Date.now(),
       };
       this.ctx.acceptWebSocket(server, ["doctor"]);
@@ -170,7 +197,6 @@ export class HospitalRelay extends DurableObject {
     } else {
       return new Response("Forbidden", { status: 403 });
     }
-
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -178,73 +204,58 @@ export class HospitalRelay extends DurableObject {
     const meta = this.getMeta(ws);
     if (!meta) return;
     let msg;
-    try {
-      msg = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
-    } catch {
-      return;
-    }
+    try { msg = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)); } catch { return; }
     if (!msg || typeof msg !== "object") return;
 
     if (meta.role === "device") {
       const now = Date.now();
       meta.last_seen_ms = now;
-
-      if (msg.type === "heartbeat") {
-        if (msg.active_camera === "front" || msg.active_camera === "rear" || msg.active_camera === "none") {
-          meta.active_camera = msg.active_camera;
-        }
+      if (msg.type === "heartbeat" || msg.type === "session_state") {
+        if (msg.active_camera === "front" || msg.active_camera === "rear" || msg.active_camera === "none") meta.active_camera = msg.active_camera;
         if (typeof msg.monitoring_mode === "string") meta.monitoring_mode = msg.monitoring_mode.slice(0, 24);
         if (typeof msg.monitoring_active === "boolean") meta.monitoring_active = msg.monitoring_active;
+        if (typeof msg.doctor_camera_active === "boolean") meta.doctor_camera_active = msg.doctor_camera_active;
+        if (typeof msg.doctor_heartbeat_active === "boolean") meta.doctor_heartbeat_active = msg.doctor_heartbeat_active;
+        if (typeof msg.patient_selftest_active === "boolean") meta.patient_selftest_active = msg.patient_selftest_active;
         if (typeof msg.has_front_camera === "boolean") meta.has_front_camera = msg.has_front_camera;
         if (typeof msg.has_rear_camera === "boolean") meta.has_rear_camera = msg.has_rear_camera;
         if (typeof msg.has_torch === "boolean") meta.has_torch = msg.has_torch;
         if (typeof msg.concurrent_cameras === "boolean") meta.concurrent_cameras = msg.concurrent_cameras;
+        if (typeof msg.app_version === "string") meta.app_version = msg.app_version.slice(0, 24);
         this.setMeta(ws, meta);
         this.broadcastDoctors({
-          type: "device_status",
+          ...msg,
+          type: msg.type === "session_state" ? "session_state" : "device_status",
           patient_id: meta.patient_id,
           device_id: meta.device_id,
           online: true,
           active_camera: meta.active_camera,
           monitoring_mode: meta.monitoring_mode,
           monitoring_active: meta.monitoring_active,
+          doctor_camera_active: meta.doctor_camera_active,
+          doctor_heartbeat_active: meta.doctor_heartbeat_active,
+          patient_selftest_active: meta.patient_selftest_active,
+          app_version: meta.app_version,
           has_front_camera: meta.has_front_camera,
           has_rear_camera: meta.has_rear_camera,
           has_torch: meta.has_torch,
           concurrent_cameras: meta.concurrent_cameras,
           ts: new Date().toISOString(),
         });
-        ws.send(JSON.stringify({ type: "ack", server_time: new Date().toISOString() }));
-      } else if (msg.type === "reading") {
-        this.broadcastDoctors({
-          ...msg,
-          type: "reading",
-          patient_id: meta.patient_id,
-          device_id: meta.device_id,
-          ts: msg.ts || new Date().toISOString(),
-        });
-      } else if (msg.type === "bp") {
-        this.broadcastDoctors({
-          ...msg,
-          type: "bp",
-          patient_id: meta.patient_id,
-          device_id: meta.device_id,
-          ts: msg.ts || new Date().toISOString(),
-        });
+        if (msg.type === "heartbeat") ws.send(JSON.stringify({ type: "ack", server_time: new Date().toISOString() }));
+      } else if (msg.type === "reading" || msg.type === "bp" || msg.type === "webrtc_offer" || msg.type === "webrtc_ice") {
+        this.broadcastDoctors({ ...msg, patient_id: meta.patient_id, device_id: meta.device_id, ts: msg.ts || new Date().toISOString() });
       } else if (msg.type === "mood") {
-        this.broadcastDoctors({
-          ...msg,
-          type: "mood",
-          patient_id: meta.patient_id,
-          device_id: meta.device_id,
-          is_experimental: true,
-          ts: msg.ts || new Date().toISOString(),
-        });
+        this.broadcastDoctors({ ...msg, type: "mood", patient_id: meta.patient_id, device_id: meta.device_id, is_experimental: true, ts: msg.ts || new Date().toISOString() });
       } else if (msg.type === "camera_state") {
         if (msg.camera === "front" || msg.camera === "rear" || msg.camera === "none") meta.active_camera = msg.camera;
         if (typeof msg.streaming === "boolean") meta.monitoring_active = msg.streaming;
+        if (typeof msg.doctor_camera_active === "boolean") meta.doctor_camera_active = msg.doctor_camera_active;
+        if (typeof msg.doctor_heartbeat_active === "boolean") meta.doctor_heartbeat_active = msg.doctor_heartbeat_active;
+        if (typeof msg.patient_selftest_active === "boolean") meta.patient_selftest_active = msg.patient_selftest_active;
         this.setMeta(ws, meta);
         this.broadcastDoctors({
+          ...msg,
           type: "camera_state",
           patient_id: meta.patient_id,
           device_id: meta.device_id,
@@ -276,25 +287,15 @@ export class HospitalRelay extends DurableObject {
           jpeg_b64: msg.jpeg_b64,
           ts: new Date().toISOString(),
         });
-      } else if (msg.type === "webrtc_offer" || msg.type === "webrtc_ice") {
-        this.broadcastDoctors({
-          ...msg,
-          patient_id: meta.patient_id,
-          device_id: meta.device_id,
-          ts: new Date().toISOString(),
-        });
       } else if (msg.type === "revoked") {
         meta.monitoring_active = false;
+        meta.doctor_camera_active = false;
+        meta.doctor_heartbeat_active = false;
+        meta.patient_selftest_active = false;
         meta.active_camera = "none";
         meta.monitoring_mode = "idle";
         this.setMeta(ws, meta);
-        this.broadcastDoctors({
-          type: "monitoring_revoked",
-          patient_id: meta.patient_id,
-          device_id: meta.device_id,
-          by: "patient",
-          ts: new Date().toISOString(),
-        });
+        this.broadcastDoctors({ type: "monitoring_revoked", patient_id: meta.patient_id, device_id: meta.device_id, by: "patient", ts: new Date().toISOString() });
       } else {
         this.setMeta(ws, meta);
       }
@@ -307,25 +308,36 @@ export class HospitalRelay extends DurableObject {
         return;
       }
       const targetPatient = typeof msg.patient_id === "string" ? msg.patient_id : null;
-      if (!targetPatient) return;
+      if (msg.type === "watch_leave") {
+        const prev = meta.watching_patient_id;
+        meta.watching_patient_id = null;
+        this.setMeta(ws, meta);
+        if (prev) this.sendToPatient(prev, { type: "watcher_count", count: this.countWatchers(prev) });
+        return;
+      }
+      if (!targetPatient || !DOCTOR_COMMANDS.has(msg.type)) return;
 
-      const allowed = new Set([
-        "camera_switch",
-        "webrtc_watch",
-        "webrtc_answer",
-        "webrtc_ice",
-        "webrtc_close",
-        "revoke_monitoring",
-        "request_snapshot",
-      ]);
-      if (!allowed.has(msg.type)) return;
+      if (msg.type === "webrtc_watch" || msg.type === "camera_on") {
+        const prev = meta.watching_patient_id;
+        meta.watching_patient_id = targetPatient;
+        this.setMeta(ws, meta);
+        if (prev && prev !== targetPatient) {
+          this.sendToPatient(prev, { type: "watcher_count", count: this.countWatchers(prev) });
+        }
+      } else if (msg.type === "webrtc_close" || msg.type === "camera_off") {
+        if (meta.watching_patient_id === targetPatient) {
+          meta.watching_patient_id = null;
+          this.setMeta(ws, meta);
+        }
+      }
 
       const delivered = this.sendToPatient(targetPatient, {
         ...msg,
         from_admin: meta.email,
+        watchers: this.countWatchers(targetPatient),
         ts: new Date().toISOString(),
       });
-      if (delivered === 0 && (msg.type === "camera_switch" || msg.type === "webrtc_watch")) {
+      if (delivered === 0 && msg.type !== "webrtc_ice" && msg.type !== "webrtc_close") {
         ws.send(JSON.stringify({
           type: "device_unreachable",
           patient_id: targetPatient,
@@ -333,12 +345,12 @@ export class HospitalRelay extends DurableObject {
           request_id: msg.request_id || null,
           error: "Patient tablet is offline or disconnected",
         }));
-      } else if (msg.type === "camera_switch") {
+      } else if (msg.type === "camera_switch" || msg.type === "camera_on" || msg.type === "camera_off" || msg.type === "heartbeat_start" || msg.type === "heartbeat_stop") {
         ws.send(JSON.stringify({
           type: "command_dispatched",
           patient_id: targetPatient,
-          command: "camera_switch",
-          camera: msg.camera === "front" ? "front" : "rear",
+          command: msg.type,
+          camera: msg.camera || null,
           request_id: msg.request_id || null,
           delivered,
         }));
@@ -356,8 +368,16 @@ export class HospitalRelay extends DurableObject {
         online: false,
         active_camera: "none",
         monitoring_active: false,
+        doctor_camera_active: false,
+        doctor_heartbeat_active: false,
+        patient_selftest_active: false,
         ts: new Date().toISOString(),
       });
+    } else if (meta && meta.role === "doctor" && meta.watching_patient_id) {
+      const prev = meta.watching_patient_id;
+      meta.watching_patient_id = null;
+      this.setMeta(ws, meta);
+      this.sendToPatient(prev, { type: "watcher_count", count: this.countWatchers(prev) });
     }
   }
 
@@ -370,72 +390,46 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const origin = request.headers.get("origin");
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: corsHeaders(origin) });
-    }
-
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(origin) });
     if (url.pathname === "/" || url.pathname === "/health") {
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          service: "pulso-hospital-relay",
-          ws_endpoints: ["/ws/device", "/ws/doctor"],
-          api_base: API_BASE,
-          time: new Date().toISOString(),
-        }),
-        { headers: { "Content-Type": "application/json", ...corsHeaders(origin) } },
-      );
+      return new Response(JSON.stringify({ ok: true, service: "pulso-hospital-relay", version: "2.0.0", ws_endpoints: ["/ws/device", "/ws/doctor"], api_base: API_BASE, time: new Date().toISOString() }), { headers: { "Content-Type": "application/json", ...corsHeaders(origin) } });
     }
-
     if (url.pathname === "/ws/device") {
       const token = url.searchParams.get("token") || "";
       if (!token.startsWith("pst_")) return new Response("Unauthorized", { status: 401 });
-      const check = await fetch(`${API_BASE}/api/device/me`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
+      const check = await fetch(API_BASE + "/api/device/me", { headers: { authorization: "Bearer " + token } });
       if (!check.ok) return new Response("Unauthorized", { status: 401 });
       const info = await check.json();
       if (!info?.patient?.id || !info?.device?.id) return new Response("Unauthorized", { status: 401 });
-
       const headers = new Headers(request.headers);
       headers.set("x-pulso-role", "device");
       headers.set("x-pulso-patient-id", String(info.patient.id));
       headers.set("x-pulso-device-id", String(info.device.id));
-      headers.set("x-pulso-camera", String(info.device.active_camera || "rear"));
+      headers.set("x-pulso-camera", String(info.device.active_camera || "none"));
       headers.set("x-pulso-mode", String(info.device.monitoring_mode || "idle"));
       headers.set("x-pulso-active", String(info.device.monitoring_active === true));
+      headers.set("x-pulso-app-version", String(info.device.app_version || ""));
       headers.set("x-pulso-front", String(info.device.has_front_camera !== false));
       headers.set("x-pulso-rear", String(info.device.has_rear_camera !== false));
       headers.set("x-pulso-torch", String(info.device.has_torch !== false));
       headers.set("x-pulso-concurrent", String(info.device.concurrent_cameras === true));
-
-      const id = env.HOSPITAL_RELAY.idFromName("global");
-      const stub = env.HOSPITAL_RELAY.get(id);
-      return stub.fetch(new Request(request.url, { headers }));
+      return env.HOSPITAL_RELAY.get(env.HOSPITAL_RELAY.idFromName("global")).fetch(new Request(request.url, { headers }));
     }
-
     if (url.pathname === "/ws/doctor") {
       if (origin && !isAllowedOrigin(origin)) return new Response("Origin forbidden", { status: 403 });
       const token = url.searchParams.get("token") || "";
       if (!token) return new Response("Unauthorized", { status: 401 });
-      const check = await fetch(`${API_BASE}/api/admin/me`, {
-        headers: { authorization: `Bearer ${token}` },
-      });
+      const check = await fetch(API_BASE + "/api/admin/me", { headers: { authorization: "Bearer " + token } });
       if (check.status === 403) return new Response("Forbidden", { status: 403 });
       if (!check.ok) return new Response("Unauthorized", { status: 401 });
       const info = await check.json();
       if (!info?.admin) return new Response("Forbidden", { status: 403 });
-
       const headers = new Headers(request.headers);
       headers.set("x-pulso-role", "doctor");
       headers.set("x-pulso-user-id", String(info.user_id || ""));
       headers.set("x-pulso-email", String(info.email || ""));
-
-      const id = env.HOSPITAL_RELAY.idFromName("global");
-      const stub = env.HOSPITAL_RELAY.get(id);
-      return stub.fetch(new Request(request.url, { headers }));
+      return env.HOSPITAL_RELAY.get(env.HOSPITAL_RELAY.idFromName("global")).fetch(new Request(request.url, { headers }));
     }
-
     return new Response("Not found", { status: 404, headers: corsHeaders(origin) });
   },
 };

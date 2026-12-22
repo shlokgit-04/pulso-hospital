@@ -1,8 +1,10 @@
 package com.pulso.hospital.ui
 
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,22 +12,29 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.pulso.hospital.data.LiveMonitoringUiState
 import com.pulso.hospital.ui.theme.PulsoBorder
 import com.pulso.hospital.ui.theme.PulsoCanvas
@@ -43,6 +52,9 @@ import com.pulso.hospital.ui.theme.PulsoWarnBorder
 @Composable
 fun HeartbeatScreen(
     liveState: LiveMonitoringUiState,
+    onAttachPreview: (PreviewView) -> Unit,
+    onStartSelfTest: () -> Unit,
+    onStopSelfTest: () -> Unit,
     onBack: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize().background(PulsoCanvas)) {
@@ -61,7 +73,12 @@ fun HeartbeatScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Heartbeat detection", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = PulsoInk)
                 Text(
-                    if (liveState.torchActive) "Rear camera and flashlight active" else "Rear camera active",
+                    when {
+                        liveState.doctorHeartbeatActive && !liveState.patientSelfTestActive -> "Active for doctor monitoring"
+                        liveState.patientSelfTestActive && liveState.doctorCameraActive -> "Self-test + doctor monitoring active"
+                        liveState.torchActive -> "Rear camera and flashlight active"
+                        else -> "Tap Start for fingertip PPG check"
+                    },
                     fontSize = 12.sp,
                     color = PulsoInkSecondary
                 )
@@ -75,7 +92,7 @@ fun HeartbeatScreen(
                     .padding(horizontal = 10.dp, vertical = 5.dp)
             ) {
                 StatusDot(if (liveState.wsConnected) PulsoGood else PulsoInkMuted)
-                Text(if (liveState.wsConnected) "Syncing" else "Local", fontSize = 11.sp, color = PulsoInkSecondary)
+                Text(if (liveState.wsConnected) "Synced" else "Local", fontSize = 11.sp, color = PulsoInkSecondary)
             }
         }
 
@@ -87,62 +104,108 @@ fun HeartbeatScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Column(modifier = Modifier.widthIn(max = 920.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                // Big BPM readout panel
+                // Big BPM + compact live finger-placement preview side-by-side!
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(PulsoSurface, RoundedCornerShape(20.dp))
                         .border(1.dp, PulsoBorder, RoundedCornerShape(20.dp))
-                        .padding(24.dp),
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Heart rate", fontSize = 13.sp, color = PulsoInkMuted)
                         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
                                 text = liveState.bpm?.let { Math.round(it).toString() } ?: "—",
-                                fontSize = 76.sp,
+                                fontSize = 68.sp,
                                 fontWeight = FontWeight.Medium,
                                 fontFamily = FontFamily.Monospace,
                                 color = PulsoRed,
-                                lineHeight = 76.sp
+                                lineHeight = 68.sp
                             )
-                            Text(
-                                "BPM",
-                                fontSize = 18.sp,
-                                color = PulsoInkMuted,
-                                modifier = Modifier.padding(bottom = 14.dp)
-                            )
+                            Text("BPM", fontSize = 16.sp, color = PulsoInkMuted, modifier = Modifier.padding(bottom = 12.dp))
                         }
-                    }
-
-                    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = when (liveState.ppgState) {
                                 "locked" -> "High-confidence lock"
                                 "preliminary" -> "Refining pulse"
-                                "no_contact" -> "Place fingertip on camera"
-                                "clipped" -> "Reduce finger pressure"
+                                "no_contact" -> "Place fingertip on rear lens + flash"
+                                "clipped" -> "Reduce finger pressure slightly"
                                 "motion" -> "Hold hand steady"
                                 "low_light" -> "Need brighter light"
-                                else -> "Calibrating signal"
+                                else -> if (liveState.patientSelfTestActive || liveState.doctorHeartbeatActive) "Calibrating signal" else "Ready to measure"
                             },
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                             color = if (liveState.ppgState == "locked") PulsoGood else PulsoInk
                         )
                         Text(
-                            "Signal quality ${liveState.signalQuality}% · ${liveState.fps.toInt()} FPS",
+                            "SQI ${liveState.signalQuality}% · Flash ${if (liveState.torchActive) "ON" else "OFF"} · Cam ${liveState.activeCamera.uppercase()}",
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             color = PulsoInkSecondary
                         )
                     }
+
+                    // Compact shared CameraX preview (zero extra camera session / negligible CPU!)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 128.dp, height = 96.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF111827))
+                                .border(1.dp, PulsoBorder, RoundedCornerShape(12.dp))
+                        ) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    PreviewView(ctx).apply {
+                                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                        onAttachPreview(this)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        Text("Lens preview", fontSize = 10.sp, color = PulsoInkMuted)
+                    }
                 }
 
-                // Error / guidance banner (never stale!)
-                val alert = liveState.cameraError ?: liveState.warningMessage
+                // Independent Patient Self-Test Start / Stop Controls
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        enabled = !liveState.patientSelfTestActive,
+                        onClick = onStartSelfTest,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = PulsoRed, contentColor = Color.White),
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Text("Start self-test", fontWeight = FontWeight.Medium)
+                    }
+                    OutlinedButton(
+                        enabled = liveState.patientSelfTestActive,
+                        onClick = onStopSelfTest,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Text("Stop self-test", fontWeight = FontWeight.Medium, color = PulsoInk)
+                    }
+                }
+                if (liveState.doctorCameraActive || liveState.doctorHeartbeatActive) {
+                    Text(
+                        text = "Doctor monitoring is independently active — stopping self-test will not interrupt the doctor's session.",
+                        fontSize = 12.sp,
+                        color = PulsoInkSecondary
+                    )
+                }
+
+                val alert = liveState.cameraError ?: liveState.resourceNote ?: liveState.warningMessage
                 if (!alert.isNullOrBlank()) {
                     Text(
                         text = alert,
@@ -156,14 +219,12 @@ fun HeartbeatScreen(
                     )
                 }
 
-                // Live crimson waveform oscilloscope
                 PulseWaveformChart(
                     samples = liveState.waveform,
-                    active = liveState.cameraStreaming,
-                    height = 200.dp
+                    active = liveState.patientSelfTestActive || liveState.doctorHeartbeatActive,
+                    height = 190.dp
                 )
 
-                // Secondary metrics strip
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     MetricBox("HRV (RMSSD)", liveState.hrvRmssd?.let { "$it ms" } ?: "—", Modifier.weight(1f))
                     MetricBox("Resp. rate", liveState.respiratoryRate?.let { "$it /min" } ?: "—", Modifier.weight(1f))
@@ -171,25 +232,24 @@ fun HeartbeatScreen(
                     MetricBox("Channel", liveState.dominantChannel ?: "—", Modifier.weight(1f))
                 }
 
-                // Placement instructions
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(PulsoSurface, RoundedCornerShape(16.dp))
                         .border(1.dp, PulsoBorder, RoundedCornerShape(16.dp))
-                        .padding(18.dp),
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text("How to place your finger", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = PulsoInk)
+                    Text("Finger placement guide", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = PulsoInk)
                     Text(
-                        "Rest your fingertip gently over BOTH the rear camera lens and LED flashlight. Do not press hard. Keep still for 15–20 seconds for a locked reading.",
+                        "Use the small preview above to confirm your fingertip covers BOTH the rear lens and flash lightly. A steady warm-red image means good contact.",
                         fontSize = 13.sp,
                         color = PulsoInkSecondary,
                         lineHeight = 19.sp
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        "Thermal safety: the flashlight automatically pauses after 25 seconds of continuous illumination.",
+                        "Thermal safety: flashlight pauses automatically after 25 seconds of continuous use.",
                         fontSize = 12.sp,
                         color = PulsoInkMuted
                     )

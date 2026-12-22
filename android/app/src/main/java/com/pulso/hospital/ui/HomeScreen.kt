@@ -41,6 +41,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pulso.hospital.BuildConfig
+import com.pulso.hospital.data.AppUpdateInfo
 import com.pulso.hospital.data.LiveMonitoringUiState
 import com.pulso.hospital.data.PatientProfile
 import com.pulso.hospital.ui.theme.PulsoBorder
@@ -59,6 +61,10 @@ import com.pulso.hospital.ui.theme.PulsoSurface
 fun HomeScreen(
     patient: PatientProfile,
     liveState: LiveMonitoringUiState,
+    availableUpdate: AppUpdateInfo?,
+    updateProgress: Int?,
+    onInstallUpdate: () -> Unit,
+    onCheckUpdates: () -> Unit,
     onOpenHeartbeat: () -> Unit,
     onOpenBp: () -> Unit,
     onOpenMood: () -> Unit,
@@ -120,6 +126,36 @@ fun HomeScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Column(modifier = Modifier.widthIn(max = 920.dp).fillMaxWidth()) {
+                if (availableUpdate != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 16.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(PulsoRedSoft)
+                            .border(1.dp, PulsoRedBorder, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Update available: v${availableUpdate.versionName}",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = PulsoRedDark
+                            )
+                            Text(
+                                if (updateProgress != null) "Downloading update ($updateProgress%)..." else "Your account and settings stay intact during update.",
+                                fontSize = 12.sp,
+                                color = PulsoInkSecondary
+                            )
+                        }
+                        TextButton(enabled = updateProgress == null, onClick = onInstallUpdate) {
+                            Text(if (updateProgress != null) "$updateProgress%" else "Update", color = PulsoRed, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
                 Text("Select a measurement", fontSize = 24.sp, fontWeight = FontWeight.Medium, color = PulsoInk)
                 Text(
                     "Each test starts automatically with your tablet camera.",
@@ -185,11 +221,14 @@ fun HomeScreen(
                     Text("Age: ${patient.age} · Gender: ${patient.gender.replace("_", " ")}", fontSize = 13.sp, color = PulsoInkSecondary)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Hardware: Rear ${if (liveState.capabilities.hasRearCamera) "yes" else "no"} · Front ${if (liveState.capabilities.hasFrontCamera) "yes" else "no"} · Flash ${if (liveState.capabilities.hasTorch) "yes" else "no"} · Concurrent ${if (liveState.capabilities.concurrentCameras) "yes" else "no"}",
+                        "App v${BuildConfig.VERSION_NAME} · Rear ${if (liveState.capabilities.hasRearCamera) "yes" else "no"} · Front ${if (liveState.capabilities.hasFrontCamera) "yes" else "no"} · Flash ${if (liveState.capabilities.hasTorch) "yes" else "no"} · Concurrent ${if (liveState.capabilities.concurrentCameras) "yes" else "no"}",
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
                         color = PulsoInkMuted
                     )
+                    TextButton(onClick = { showAccount = false; onCheckUpdates() }) {
+                        Text("Check for updates", color = PulsoRed)
+                    }
                 }
             },
             confirmButton = {

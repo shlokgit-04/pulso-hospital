@@ -22,10 +22,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import com.pulso.hospital.data.AppUpdateInfo
 import com.pulso.hospital.data.MonitoringMode
 import com.pulso.hospital.data.PatientProfile
 import com.pulso.hospital.data.PulsoApiClient
-import com.pulso.hospital.data.SessionStore
 import com.pulso.hospital.service.MonitoringForegroundService
 import com.pulso.hospital.ui.BloodPressureScreen
 import com.pulso.hospital.ui.HeartbeatScreen
@@ -33,6 +33,7 @@ import com.pulso.hospital.ui.HomeScreen
 import com.pulso.hospital.ui.MoodScreen
 import com.pulso.hospital.ui.PatientAuthScreen
 import com.pulso.hospital.ui.theme.PulsoTheme
+import com.pulso.hospital.update.AppUpdateManager
 import kotlinx.coroutines.launch
 
 private enum class Screen { HOME, HEARTBEAT, BP, MOOD }
@@ -70,16 +71,14 @@ class MainActivity : ComponentActivity() {
                 var screen by remember { mutableStateOf(Screen.HOME) }
                 var hasMoodConsent by remember { mutableStateOf(store.hasMoodConsent()) }
                 var pendingMode by remember { mutableStateOf<MonitoringMode?>(null) }
+                var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+                var updateProgress by remember { mutableStateOf<Int?>(null) }
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
                 ) { grants ->
                     val camGranted = grants[Manifest.permission.CAMERA] == true || hasCameraPermission()
-                    if (camGranted) {
-                        pendingMode?.let { mode ->
-                            startMonitoringAndBind(mode)
-                        }
-                    }
+                    if (camGranted) pendingMode?.let { startMonitoringAndBind(it) }
                     pendingMode = null
                 }
 
@@ -88,14 +87,14 @@ class MainActivity : ComponentActivity() {
                     if (!hasCameraPermission()) needed.add(Manifest.permission.CAMERA)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        needed.add(Manifest.permission.POST_NOTIFICATIONS)
-                    }
-                    if (needed.isEmpty()) {
-                        startMonitoringAndBind(mode)
-                    } else {
-                        pendingMode = mode
-                        permissionLauncher.launch(needed.toTypedArray())
+                    ) needed.add(Manifest.permission.POST_NOTIFICATIONS)
+                    if (needed.isEmpty()) startMonitoringAndBind(mode)
+                    else { pendingMode = mode; permissionLauncher.launch(needed.toTypedArray()) }
+                }
+
+                LaunchedEffect(patient?.id) {
+                    if (patient != null) {
+                        availableUpdate = AppUpdateManager.checkForUpdate()
                     }
                 }
 
@@ -123,10 +122,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 val caps = MonitoringForegroundService.detectCapabilities(this@MainActivity)
                                 api.login(username, pw, store.getOrCreateDeviceKey(), caps)
-                                    .onSuccess { res ->
-                                        store.saveSession(res.token, res.patient)
-                                        patient = res.patient
-                                    }
+                                    .onSuccess { res -> store.saveSession(res.token, res.patient); patient = res.patient }
                                     .onFailure { authError = it.message ?: "Sign in failed" }
                                 authLoading = false
                             }
@@ -136,10 +132,7 @@ class MainActivity : ComponentActivity() {
                             scope.launch {
                                 val caps = MonitoringForegroundService.detectCapabilities(this@MainActivity)
                                 api.register(fullName, age, gender, username, pw, store.getOrCreateDeviceKey(), caps)
-                                    .onSuccess { res ->
-                                        store.saveSession(res.token, res.patient)
-                                        patient = res.patient
-                                    }
+                                    .onSuccess { res -> store.saveSession(res.token, res.patient); patient = res.patient }
                                     .onFailure { authError = it.message ?: "Registration failed" }
                                 authLoading = false
                             }
@@ -151,6 +144,20 @@ class MainActivity : ComponentActivity() {
                         Screen.HOME -> HomeScreen(
                             patient = p,
                             liveState = liveState,
+                            availableUpdate = availableUpdate,
+                            updateProgress = updateProgress,
+                            onInstallUpdate = {
+                                val upd = availableUpdate ?: return@HomeScreen
+                                updateProgress = 0
+                                scope.launch {
+                                    AppUpdateManager.downloadAndVerify(this@MainActivity, upd) { pct -> updateProgress = pct }
+                                        .onSuccess { file -> AppUpdateManager.launchSystemInstaller(this@MainActivity, file) }
+                                    updateProgress = null
+                                }
+                            },
+                            onCheckUpdates = {
+                                scope.launch { availableUpdate = AppUpdateManager.checkForUpdate() }
+                            },
                             onOpenHeartbeat = {
                                 screen = Screen.HEARTBEAT
                                 ensurePermissionsAndStart(MonitoringMode.HEARTBEAT)
@@ -161,13 +168,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onOpenMood = {
                                 screen = Screen.MOOD
-                                if (!p.isMinor || hasMoodConsent) {
-                                    ensurePermissionsAndStart(MonitoringMode.MOOD)
-                                }
+                                if (!p.isMinor || hasMoodConsent) ensurePermissionsAndStart(MonitoringMode.MOOD)
                             },
-                            onRevokeMonitoring = {
-                                MonitoringForegroundService.revoke(this@MainActivity)
-                            },
+                            onRevokeMonitoring = { MonitoringForegroundService.revoke(this@MainActivity) },
                             onSignOut = {
                                 val tok = store.getToken()
                                 MonitoringForegroundService.revoke(this@MainActivity)
@@ -180,18 +183,28 @@ class MainActivity : ComponentActivity() {
                         )
                         Screen.HEARTBEAT -> HeartbeatScreen(
                             liveState = liveState,
-                            onBack = { screen = Screen.HOME }
+                            onAttachPreview = { pv ->
+                                pendingPreview = pv
+                                boundService?.attachPreviewSurface(pv.surfaceProvider)
+                            },
+                            onStartSelfTest = { ensurePermissionsAndStart(MonitoringMode.HEARTBEAT) },
+                            onStopSelfTest = { MonitoringForegroundService.stopSelfTest(this@MainActivity) },
+                            onBack = {
+                                pendingPreview = null
+                                boundService?.attachPreviewSurface(null)
+                                screen = Screen.HOME
+                            }
                         )
                         Screen.BP -> BloodPressureScreen(
                             liveState = liveState,
                             onSubmitCuffReading = { reading ->
-                                if (boundService != null) {
-                                    boundService?.pushBp(reading)
-                                } else {
-                                    store.getToken()?.let { tok -> scope.launch { api.sendBp(tok, reading) } }
-                                }
+                                if (boundService != null) boundService?.pushBp(reading)
+                                else store.getToken()?.let { tok -> scope.launch { api.sendBp(tok, reading) } }
                             },
-                            onBack = { screen = Screen.HOME }
+                            onBack = {
+                                MonitoringForegroundService.stopSelfTest(this@MainActivity)
+                                screen = Screen.HOME
+                            }
                         )
                         Screen.MOOD -> MoodScreen(
                             patient = p,
@@ -204,14 +217,13 @@ class MainActivity : ComponentActivity() {
                             onGrantConsent = { name, rel ->
                                 store.setMoodConsent(true)
                                 hasMoodConsent = true
-                                store.getToken()?.let { tok ->
-                                    scope.launch { api.recordConsent(tok, "mood_detection_child", true, name, rel) }
-                                }
+                                store.getToken()?.let { tok -> scope.launch { api.recordConsent(tok, "mood_detection_child", true, name, rel) } }
                                 ensurePermissionsAndStart(MonitoringMode.MOOD)
                             },
                             onBack = {
                                 pendingPreview = null
                                 boundService?.attachPreviewSurface(null)
+                                MonitoringForegroundService.stopMood(this@MainActivity)
                                 screen = Screen.HOME
                             }
                         )
@@ -239,10 +251,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isBound) {
-            runCatching { unbindService(conn) }
-            isBound = false
-        }
+        if (isBound) { runCatching { unbindService(conn) }; isBound = false }
         super.onDestroy()
     }
 }
