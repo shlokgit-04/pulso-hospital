@@ -1,13 +1,12 @@
 import {
   ClerkLoaded,
   ClerkLoading,
+  Show,
   SignIn,
-  SignedIn,
-  SignedOut,
   UserButton,
   useAuth,
   useUser,
-} from '@clerk/clerk-react';
+} from '@clerk/react';
 import {
   Activity,
   ArrowLeft,
@@ -874,7 +873,7 @@ export default function App() {
         </div>
       </ClerkLoading>
       <ClerkLoaded>
-        <SignedOut>
+        <Show when="signed-out">
           <div className="flex min-h-dvh flex-col items-center justify-center bg-[#F9FAFB] px-4 py-10">
             <div className="mb-6 flex items-center gap-3">
               <PulsoMark />
@@ -888,10 +887,10 @@ export default function App() {
               Restricted strictly to the authorized clinician account (<span className="font-mono-num">{CONFIG.AUTHORIZED_ADMIN_EMAIL}</span>). Patients register directly in the Pulso Android app.
             </p>
           </div>
-        </SignedOut>
-        <SignedIn>
+        </Show>
+        <Show when="signed-in">
           <DoctorConsole />
-        </SignedIn>
+        </Show>
       </ClerkLoaded>
     </>
   );
