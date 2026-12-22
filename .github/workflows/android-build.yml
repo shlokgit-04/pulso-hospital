@@ -1,0 +1,85 @@
+name: Android Unit Tests & APK Release
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: android
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+
+      - name: Run PPG & BP parity unit tests
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build installable Android APK (release + debug)
+        run: gradle assembleRelease assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare named APK artifact
+        run: |
+          mkdir -p ../release-assets
+          cp app/build/outputs/apk/release/app-release.apk ../release-assets/pulso-hospital-v1.0.0.apk
+          ls -lh ../release-assets/pulso-hospital-v1.0.0.apk
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulso-hospital-apk
+          path: release-assets/pulso-hospital-v1.0.0.apk
+          retention-days: 90
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-unit-test-results
+          path: android/app/build/reports/tests/testDebugUnitTest/
+          retention-days: 30
+
+      - name: Publish GitHub Release with direct APK download
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Pulso Hospital Edition v1.0.0
+          body: |
+            Native Android Kotlin APK for **Pulso Hospital Edition** (red & white original Pulso experience, optical PPG heartbeat detection, experimental optical BP + cuff entry, experimental on-device ML Kit expression screening with guardian consent, and native foreground service WebRTC camera streaming with remote front/rear switching).
+
+            **Production Endpoints (compiled in):**
+            - Backend API: `https://qjmtuhnhrrdzshzkaowi.supabase.co/functions/v1/pulso-hospital-api`
+            - Realtime Relay: `wss://pulso-hospital-relay.vaneshlok04.workers.dev`
+            - Doctor Admin Dashboard: `https://pulso-hospital-admin.netlify.app`
+
+            *Note: Signed with CI release/debug key so it installs directly on Android 8.0–16 tablets after allowing "Install unknown apps".*
+          files: release-assets/pulso-hospital-v1.0.0.apk
+          make_latest: 'true'

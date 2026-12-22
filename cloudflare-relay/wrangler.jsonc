@@ -1,0 +1,16 @@
+{
+  "name": "pulso-hospital-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2025-12-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "HOSPITAL_RELAY", "class_name": "HospitalRelay" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["HospitalRelay"]
+    }
+  ]
+}
