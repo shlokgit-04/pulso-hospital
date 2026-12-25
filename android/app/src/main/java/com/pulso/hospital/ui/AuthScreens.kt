@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pulso.hospital.data.AppUpdateInfo
 import com.pulso.hospital.data.GenderOption
 import com.pulso.hospital.ui.theme.PulsoBorder
 import com.pulso.hospital.ui.theme.PulsoCanvas
@@ -55,12 +56,16 @@ import com.pulso.hospital.ui.theme.PulsoSurface
 fun PatientAuthScreen(
     loading: Boolean,
     errorMessage: String?,
+    availableUpdate: AppUpdateInfo? = null,
+    updateProgress: Int? = null,
+    onInstallUpdate: () -> Unit = {},
     onLogin: (username: String, passwordOrPin: String) -> Unit,
-    onRegister: (fullName: String, age: Int, gender: String, username: String, passwordOrPin: String) -> Unit
+    onRegister: (fullName: String, age: Int, gender: String, room: String?, username: String, passwordOrPin: String) -> Unit
 ) {
     var isRegister by remember { mutableStateOf(false) }
     var fullName by remember { mutableStateOf("") }
     var ageText by remember { mutableStateOf("") }
+    var roomText by remember { mutableStateOf("") }
     var gender by remember { mutableStateOf(GenderOption.MALE) }
     var genderExpanded by remember { mutableStateOf(false) }
     var username by remember { mutableStateOf("") }
@@ -92,10 +97,58 @@ fun PatientAuthScreen(
                 Column {
                     Text("Pulso", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = PulsoInk)
                     Text(
-                        if (isRegister) "Create patient account" else "Patient sign in",
+                        if (isRegister) "Create patient account · username & PIN" else "Patient sign in · no Google login needed",
                         fontSize = 13.sp,
                         color = PulsoInkSecondary
                     )
+                }
+            }
+
+            if (availableUpdate != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PulsoRedSoft, RoundedCornerShape(12.dp))
+                        .border(1.dp, PulsoRedBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        if (updateProgress != null) "Downloading v${availableUpdate.versionName} ($updateProgress%)" else "App update v${availableUpdate.versionName} ready",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = PulsoRedDark
+                    )
+                    TextButton(enabled = updateProgress == null, onClick = onInstallUpdate) {
+                        Text(if (updateProgress != null) "$updateProgress%" else "Update", color = PulsoRed, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PulsoCanvas, RoundedCornerShape(12.dp))
+                    .border(1.dp, PulsoBorder, RoundedCornerShape(12.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                TextButton(
+                    onClick = { isRegister = false; localError = null },
+                    modifier = Modifier
+                        .weight(1f)
+                        .background(if (!isRegister) PulsoSurface else Color.Transparent, RoundedCornerShape(8.dp))
+                ) {
+                    Text("Sign in", color = if (!isRegister) PulsoRed else PulsoInkSecondary, fontWeight = FontWeight.Medium)
+                }
+                TextButton(
+                    onClick = { isRegister = true; localError = null },
+                    modifier = Modifier
+                        .weight(1f)
+                        .background(if (isRegister) PulsoSurface else Color.Transparent, RoundedCornerShape(8.dp))
+                ) {
+                    Text("Create account", color = if (isRegister) PulsoRed else PulsoInkSecondary, fontWeight = FontWeight.Medium)
                 }
             }
 
@@ -152,6 +205,14 @@ fun PatientAuthScreen(
                         }
                     }
                 }
+                OutlinedTextField(
+                    value = roomText,
+                    onValueChange = { roomText = it },
+                    label = { Text("Ward / Room (optional)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             OutlinedTextField(
@@ -197,7 +258,7 @@ fun PatientAuthScreen(
                             age == null || age !in 0..120 -> localError = "Please enter a valid age (0-120)."
                             username.length < 3 -> localError = "Username must be at least 3 characters."
                             password.length < 4 -> localError = "Password or PIN must be at least 4 characters."
-                            else -> onRegister(fullName, age, gender.apiValue, username, password)
+                            else -> onRegister(fullName, age, gender.apiValue, roomText.trim().ifBlank { null }, username, password)
                         }
                     } else {
                         if (username.isBlank() || password.isBlank()) {

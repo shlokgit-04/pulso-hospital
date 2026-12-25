@@ -51,55 +51,74 @@ jobs:
             echo "No KEYSTORE_B64 secret configured; using default debug signing key."
           fi
 
+      - name: Resolve release version dynamically
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BASE_VER=$(grep -E 'propVersionName.*"[0-9]+\.[0-9]+\.[0-9]+"' app/build.gradle.kts | sed -E 's/.*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')
+          BASE_CODE=$(grep -E 'propVersionCode.*\?: [0-9]+' app/build.gradle.kts | sed -E 's/.*\?: ([0-9]+).*/\1/')
+          if [ -z "$BASE_VER" ]; then BASE_VER="2.1.0"; fi
+          if [ -z "$BASE_CODE" ]; then BASE_CODE="3"; fi
+          MAJOR_MINOR=$(echo "$BASE_VER" | cut -d. -f1,2)
+          FINAL_VER="$BASE_VER"
+          FINAL_CODE="$BASE_CODE"
+          if gh release view "v${BASE_VER}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            FINAL_VER="${MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
+            FINAL_CODE="$((BASE_CODE + GITHUB_RUN_NUMBER))"
+          fi
+          echo "version=$FINAL_VER" >> "$GITHUB_OUTPUT"
+          echo "code=$FINAL_CODE" >> "$GITHUB_OUTPUT"
+          echo "Resolved release v$FINAL_VER (versionCode=$FINAL_CODE)"
+
       - name: Run PPG, BP & Auto-Update unit tests
-        run: gradle testDebugUnitTest --no-daemon --stacktrace
+        run: gradle testDebugUnitTest "-PappVersionName=${{ steps.ver.outputs.version }}" "-PappVersionCode=${{ steps.ver.outputs.code }}" --no-daemon --stacktrace
 
       - name: Build installable Android APK (release)
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon --stacktrace
+        run: gradle assembleRelease "-PappVersionName=${{ steps.ver.outputs.version }}" "-PappVersionCode=${{ steps.ver.outputs.code }}" --no-daemon --stacktrace
 
       - name: Prepare named APK artifact
         run: |
           mkdir -p ../release-assets
-          cp app/build/outputs/apk/release/app-release.apk ../release-assets/pulso-hospital-v2.0.0.apk
-          ls -lh ../release-assets/pulso-hospital-v2.0.0.apk
+          cp app/build/outputs/apk/release/app-release.apk "../release-assets/pulso-hospital-v${{ steps.ver.outputs.version }}.apk"
+          ls -lh "../release-assets/pulso-hospital-v${{ steps.ver.outputs.version }}.apk"
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pulso-hospital-apk-v2.0.0
-          path: release-assets/pulso-hospital-v2.0.0.apk
+          name: pulso-hospital-apk-v${{ steps.ver.outputs.version }}
+          path: release-assets/pulso-hospital-v${{ steps.ver.outputs.version }}.apk
           retention-days: 90
 
       - name: Upload unit test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: android-unit-test-results-v2.0.0
+          name: android-unit-test-results-v${{ steps.ver.outputs.version }}
           path: android/app/build/reports/tests/testDebugUnitTest/
           retention-days: 30
 
-      - name: Publish GitHub Release v2.0.0 with direct APK download
+      - name: Publish GitHub Release v${{ steps.ver.outputs.version }} with direct APK download
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.0
-          name: Pulso Hospital Edition v2.0.0
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Pulso Hospital Edition v${{ steps.ver.outputs.version }}
           body: |
-            Major performance & clinical workflow release for **Pulso Hospital Edition**:
-            - **Fixed live camera lag:** Direct zero-Bitmap `YUV_420_888` -> WebRTC I420 frame capture (480x360, adaptive 150–650 kbps bitrate, 24 FPS max, hardware H.264/VP8 encoding, `MAINTAIN_FRAMERATE`, ICE buffering, zero idle encoding, offloaded 3 FPS JPEG fallback).
-            - **Full-screen doctor camera monitor:** Clicking a patient opens full-screen live video immediately with zero heartbeat clutter.
-            - **Separate independent controls:** Camera ON/OFF, Front/Rear, Rotate CW/CCW, Flip H/V (zero-restart display transforms) separated cleanly from Heartbeat ON/OFF.
-            - **Small patient-side PPG camera preview:** Compact 128×96dp shared CameraX lens preview during fingertip PPG with finger guide, camera/flash status, and SQI.
-            - **Independent patient self-test Start/Stop controls:** Stopping self-test never interrupts an active doctor monitoring session.
-            - **Built-in SHA-256 verified auto-update checker** (`AppUpdateManager.kt`) + persistent release keystore CI support (`KEYSTORE_B64`).
+            Automated release for **Pulso Hospital Edition v${{ steps.ver.outputs.version }}**:
+            - **Stable continuous live connection:** Eliminated overlapping socket reconnects, added keepalive pings & relay offline grace so buttons stay responsive.
+            - **Upgraded camera pipeline (640x480, 1.2 Mbps):** Sharper WebRTC + TURN NAT traversal + higher-detail relay fallback.
+            - **Strict Camera OFF power/RAM control:** Turning Camera OFF in Doctor Console unbinds CameraX completely (green camera light turns OFF immediately, zero camera RAM until turned ON again).
+            - **Auto torch safety:** Flashlight automatically turns OFF whenever you leave or minimize the app.
+            - **In-app GitHub release auto-updater:** Prompts automatically whenever a newer release is pushed to GitHub.
 
             **Production Endpoints (compiled in):**
             - Backend API: `https://qjmtuhnhrrdzshzkaowi.supabase.co/functions/v1/pulso-hospital-api`
             - Realtime Relay: `wss://pulso-hospital-relay.vaneshlok04.workers.dev`
             - Doctor Admin Website: `https://pulso-hospital-admin.netlify.app`
-          files: release-assets/pulso-hospital-v2.0.0.apk
+          files: release-assets/pulso-hospital-v${{ steps.ver.outputs.version }}.apk
           make_latest: 'true'

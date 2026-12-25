@@ -42,6 +42,7 @@ class SessionStore(context: Context) {
             .putString("patient_room", patient.room)
             .putBoolean("patient_is_minor", patient.isMinor)
             .putBoolean("monitoring_revoked", false)
+            .putBoolean("patient_revoked", false)
             .apply()
     }
 
@@ -84,6 +85,12 @@ class SessionStore(context: Context) {
     }
 
     fun isRevoked(): Boolean = prefs.getBoolean("monitoring_revoked", false)
+
+    fun setPatientRevoked(revoked: Boolean) {
+        prefs.edit().putBoolean("patient_revoked", revoked).apply()
+    }
+
+    fun isPatientRevoked(): Boolean = prefs.getBoolean("patient_revoked", false)
 
     fun clearSession() {
         val key = getOrCreateDeviceKey()

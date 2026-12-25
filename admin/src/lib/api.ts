@@ -64,6 +64,15 @@ export const adminApi = {
     }),
   revokeMonitoring: (getToken: TokenGetter, id: string) =>
     request<{ revoked: boolean }>(getToken, `/api/patients/${id}/revoke`, { method: 'POST' }),
+  restoreMonitoring: (getToken: TokenGetter, id: string) =>
+    request<{ restored: boolean; last_revoked_by?: 'doctor' | 'patient' }>(getToken, `/api/patients/${id}/restore`, {
+      method: 'POST',
+    }),
+  resetAllPatients: (getToken: TokenGetter) =>
+    request<{ deleted: boolean }>(getToken, '/api/admin/patients/reset-all', {
+      method: 'POST',
+      body: JSON.stringify({ confirm: 'RESET_ALL_PATIENTS' }),
+    }),
   getAuditLogs: (getToken: TokenGetter) =>
     request<{ logs: AuditLogRow[] }>(getToken, '/api/admin/audit'),
 };

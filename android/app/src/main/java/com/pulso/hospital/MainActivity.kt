@@ -6,14 +6,21 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -22,6 +29,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.pulso.hospital.data.AppUpdateInfo
 import com.pulso.hospital.data.MonitoringMode
 import com.pulso.hospital.data.PatientProfile
@@ -35,6 +45,7 @@ import com.pulso.hospital.ui.PatientAuthScreen
 import com.pulso.hospital.ui.theme.PulsoTheme
 import com.pulso.hospital.update.AppUpdateManager
 import kotlinx.coroutines.launch
+import java.io.File
 
 private enum class Screen { HOME, HEARTBEAT, BP, MOOD }
 
@@ -72,29 +83,87 @@ class MainActivity : ComponentActivity() {
                 var hasMoodConsent by remember { mutableStateOf(store.hasMoodConsent()) }
                 var pendingMode by remember { mutableStateOf<MonitoringMode?>(null) }
                 var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+                var updateDismissedVersion by remember { mutableStateOf<String?>(null) }
                 var updateProgress by remember { mutableStateOf<Int?>(null) }
+                var updateError by remember { mutableStateOf<String?>(null) }
+                var pendingApkPath by remember { mutableStateOf<String?>(null) }
+                var lastUpdateCheckMs by remember { mutableStateOf(0L) }
+                var cameraPermGranted by remember { mutableStateOf(hasCameraPermission()) }
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
                 ) { grants ->
                     val camGranted = grants[Manifest.permission.CAMERA] == true || hasCameraPermission()
-                    if (camGranted) pendingMode?.let { startMonitoringAndBind(it) }
+                    cameraPermGranted = camGranted
+                    if (camGranted) {
+                        val mode = pendingMode
+                        if (mode != null) startMonitoringAndBind(mode)
+                        else if (patient != null) startIdleAndBind()
+                    }
                     pendingMode = null
                 }
 
-                fun ensurePermissionsAndStart(mode: MonitoringMode) {
+                fun ensurePermissionsAndStart(mode: MonitoringMode?) {
                     val needed = mutableListOf<String>()
                     if (!hasCameraPermission()) needed.add(Manifest.permission.CAMERA)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     ) needed.add(Manifest.permission.POST_NOTIFICATIONS)
-                    if (needed.isEmpty()) startMonitoringAndBind(mode)
-                    else { pendingMode = mode; permissionLauncher.launch(needed.toTypedArray()) }
+                    if (needed.isEmpty()) {
+                        cameraPermGranted = true
+                        if (mode != null) startMonitoringAndBind(mode) else startIdleAndBind()
+                    } else {
+                        pendingMode = mode
+                        permissionLauncher.launch(needed.toTypedArray())
+                    }
+                }
+
+                fun triggerUpdateInstall() {
+                    val upd = availableUpdate ?: return
+                    updateError = null
+                    updateProgress = 0
+                    scope.launch {
+                        AppUpdateManager.downloadAndVerify(this@MainActivity, upd) { pct -> updateProgress = pct }
+                            .onSuccess { file ->
+                                val launched = AppUpdateManager.launchSystemInstaller(this@MainActivity, file)
+                                pendingApkPath = if (!launched) file.absolutePath else null
+                            }
+                            .onFailure { err ->
+                                updateError = err.message ?: "Update download failed"
+                            }
+                        updateProgress = null
+                    }
+                }
+
+                // Auto-check GitHub Releases on launch and foreground resume (throttled 60s)
+                val lifecycleOwner = LocalLifecycleOwner.current
+                DisposableEffect(lifecycleOwner) {
+                    val obs = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            val pendingPath = pendingApkPath
+                            if (pendingPath != null &&
+                                (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())
+                            ) {
+                                val f = File(pendingPath)
+                                pendingApkPath = null
+                                if (f.exists()) AppUpdateManager.launchSystemInstaller(this@MainActivity, f)
+                            }
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastUpdateCheckMs >= 60_000L) {
+                                lastUpdateCheckMs = nowMs
+                                scope.launch { availableUpdate = AppUpdateManager.checkForUpdate() }
+                            }
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(obs)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
                 }
 
                 LaunchedEffect(patient?.id) {
-                    if (patient != null) {
-                        availableUpdate = AppUpdateManager.checkForUpdate()
+                    lastUpdateCheckMs = System.currentTimeMillis()
+                    availableUpdate = AppUpdateManager.checkForUpdate()
+                    if (patient != null && resumeModeRaw.isNullOrBlank()) {
+                        ensurePermissionsAndStart(null)
                     }
                 }
 
@@ -113,10 +182,43 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val updToShow = availableUpdate
+                if (updToShow != null && updateDismissedVersion != updToShow.versionName) {
+                    AlertDialog(
+                        onDismissRequest = { if (updateProgress == null) updateDismissedVersion = updToShow.versionName },
+                        title = { Text("Pulso update v${updToShow.versionName} available") },
+                        text = {
+                            Text(
+                                when {
+                                    updateProgress != null -> "Downloading release v${updToShow.versionName} from GitHub ($updateProgress%)..."
+                                    !updateError.isNullOrBlank() -> "Update error: $updateError"
+                                    pendingApkPath != null -> "Permission granted — tap Update now to install v${updToShow.versionName}."
+                                    else -> "A newer release was published on GitHub. Your login and consent settings stay intact."
+                                }
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(enabled = updateProgress == null, onClick = { triggerUpdateInstall() }) {
+                                Text(if (updateProgress != null) "$updateProgress%" else "Update now")
+                            }
+                        },
+                        dismissButton = {
+                            if (updateProgress == null) {
+                                TextButton(onClick = { updateDismissedVersion = updToShow.versionName }) {
+                                    Text("Later")
+                                }
+                            }
+                        }
+                    )
+                }
+
                 if (patient == null) {
                     PatientAuthScreen(
                         loading = authLoading,
                         errorMessage = authError,
+                        availableUpdate = availableUpdate,
+                        updateProgress = updateProgress,
+                        onInstallUpdate = { triggerUpdateInstall() },
                         onLogin = { username, pw ->
                             authLoading = true; authError = null
                             scope.launch {
@@ -127,11 +229,11 @@ class MainActivity : ComponentActivity() {
                                 authLoading = false
                             }
                         },
-                        onRegister = { fullName, age, gender, username, pw ->
+                        onRegister = { fullName, age, gender, room, username, pw ->
                             authLoading = true; authError = null
                             scope.launch {
                                 val caps = MonitoringForegroundService.detectCapabilities(this@MainActivity)
-                                api.register(fullName, age, gender, username, pw, store.getOrCreateDeviceKey(), caps)
+                                api.register(fullName, age, gender, username, pw, store.getOrCreateDeviceKey(), caps, room)
                                     .onSuccess { res -> store.saveSession(res.token, res.patient); patient = res.patient }
                                     .onFailure { authError = it.message ?: "Registration failed" }
                                 authLoading = false
@@ -144,20 +246,20 @@ class MainActivity : ComponentActivity() {
                         Screen.HOME -> HomeScreen(
                             patient = p,
                             liveState = liveState,
+                            cameraPermGranted = cameraPermGranted,
+                            batteryOptimized = !isIgnoringBatteryOptimizations(),
                             availableUpdate = availableUpdate,
                             updateProgress = updateProgress,
-                            onInstallUpdate = {
-                                val upd = availableUpdate ?: return@HomeScreen
-                                updateProgress = 0
+                            onInstallUpdate = { triggerUpdateInstall() },
+                            onCheckUpdates = {
                                 scope.launch {
-                                    AppUpdateManager.downloadAndVerify(this@MainActivity, upd) { pct -> updateProgress = pct }
-                                        .onSuccess { file -> AppUpdateManager.launchSystemInstaller(this@MainActivity, file) }
-                                    updateProgress = null
+                                    val found = AppUpdateManager.checkForUpdate()
+                                    availableUpdate = found
+                                    if (found != null) updateDismissedVersion = null
                                 }
                             },
-                            onCheckUpdates = {
-                                scope.launch { availableUpdate = AppUpdateManager.checkForUpdate() }
-                            },
+                            onRequestCameraReady = { ensurePermissionsAndStart(null) },
+                            onRequestBatteryExempt = { openBatteryExemption() },
                             onOpenHeartbeat = {
                                 screen = Screen.HEARTBEAT
                                 ensurePermissionsAndStart(MonitoringMode.HEARTBEAT)
@@ -236,6 +338,14 @@ class MainActivity : ComponentActivity() {
     private fun hasCameraPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
+    private fun startIdleAndBind() {
+        MonitoringForegroundService.startIdle(this)
+        if (!isBound) {
+            bindService(Intent(this, MonitoringForegroundService::class.java), conn, Context.BIND_AUTO_CREATE)
+            isBound = true
+        }
+    }
+
     private fun startMonitoringAndBind(mode: MonitoringMode) {
         MonitoringForegroundService.startMode(this, mode)
         if (!isBound) {
@@ -244,9 +354,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun openBatteryExemption() {
+        runCatching {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        }
+    }
+
     override fun onStop() {
-        // Detach UI Preview cleanly; MonitoringForegroundService keeps running independently!
+        // Detach UI Preview cleanly and turn OFF torch automatically if user leaves the app
         boundService?.attachPreviewSurface(null)
+        if (!isChangingConfigurations) {
+            boundService?.handleUserLeftApp()
+        }
         super.onStop()
     }
 

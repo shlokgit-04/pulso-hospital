@@ -165,6 +165,13 @@ app.post('/api/patients/:id/camera', requireAdmin, async (req, res) => {
   res.json({ ok: true, camera: cam, delivered });
 });
 
+app.post('/api/patients/:id/restore', requireAdmin, async (req, res) => {
+  const patient = await db.getPatient(req.params.id);
+  if (!patient) return res.status(404).json({ error: 'Not found' });
+  await db.logAudit('admin', req.auth.userId, req.params.id, 'monitoring.restored_by_doctor');
+  res.json({ restored: true, last_revoked_by: 'doctor' });
+});
+
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
@@ -185,8 +192,14 @@ server.on('upgrade', async (req, socket, head) => {
         broadcastDoctors({ ...m, patient_id: pid, device_id: ps.device.id });
       });
       ws.on('close', () => {
-        const s = deviceSockets.get(pid); if (s) { s.delete(ws); if (!s.size) deviceSockets.delete(pid); }
-        broadcastDoctors({ type: 'device_status', patient_id: pid, online: false });
+        const s = deviceSockets.get(pid);
+        if (s) {
+          s.delete(ws);
+          if (!s.size) {
+            deviceSockets.delete(pid);
+            broadcastDoctors({ type: 'device_status', patient_id: pid, online: false });
+          }
+        }
       });
     });
   } else if (u.pathname === '/ws/doctor') {

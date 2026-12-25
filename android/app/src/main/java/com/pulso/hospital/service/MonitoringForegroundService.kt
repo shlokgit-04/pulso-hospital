@@ -1,11 +1,13 @@
 package com.pulso.hospital.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -61,6 +63,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import org.webrtc.PeerConnection
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 
@@ -85,10 +88,12 @@ class MonitoringForegroundService : LifecycleService() {
     companion object {
         const val CHANNEL_ID = "pulso_monitoring_channel"
         const val NOTIFICATION_ID = 4102
+        const val ACTION_START_IDLE = "com.pulso.hospital.action.START_IDLE"
         const val ACTION_START_MODE = "com.pulso.hospital.action.START_MODE"
         const val ACTION_STOP_SELF_TEST = "com.pulso.hospital.action.STOP_SELF_TEST"
         const val ACTION_STOP_MOOD = "com.pulso.hospital.action.STOP_MOOD"
         const val ACTION_SWITCH_CAMERA = "com.pulso.hospital.action.SWITCH_CAMERA"
+        const val ACTION_APP_BACKGROUNDED = "com.pulso.hospital.action.APP_BACKGROUNDED"
         const val ACTION_REVOKE = "com.pulso.hospital.action.REVOKE"
         const val EXTRA_MODE = "mode"
         const val EXTRA_CAMERA = "camera"
@@ -116,6 +121,16 @@ class MonitoringForegroundService : LifecycleService() {
                 runCatching { cm.concurrentCameraIds.any { it.size >= 2 } }.getOrDefault(false)
             } else false
             return DeviceCapabilities(front, rear, torch, concurrent)
+        }
+
+        fun startIdle(context: Context) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, MonitoringForegroundService::class.java).apply {
+                    action = ACTION_START_IDLE
+                }
+            )
         }
 
         fun startMode(context: Context, mode: MonitoringMode) {
@@ -169,7 +184,9 @@ class MonitoringForegroundService : LifecycleService() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var activeCameraObj: Camera? = null
     private var previewUseCase: Preview? = null
+    private var analysisUseCase: ImageAnalysis? = null
     private var surfaceProvider: Preview.SurfaceProvider? = null
+    private var lastIceServers: List<PeerConnection.IceServer> = emptyList()
     private var wakeLock: PowerManager.WakeLock? = null
     private var heartbeatJob: Job? = null
     private var torchTimerJob: Job? = null
@@ -236,14 +253,30 @@ class MonitoringForegroundService : LifecycleService() {
         previewUseCase?.setSurfaceProvider(provider)
     }
 
+    fun handleUserLeftApp() {
+        torchTimerJob?.cancel()
+        torchStartMs = 0L
+        runCatching { activeCameraObj?.cameraControl?.enableTorch(false) }
+        boundTorch = false
+        patientSelfTestActive = false
+        patientBpActive = false
+        patientMoodActive = false
+        doctorHeartbeatActive = false
+        _state.update { it.copy(torchActive = false, torchThermalPaused = false) }
+        reconcileCameraAndSessions()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         ensureForeground("Pulso monitoring ready")
 
         when (intent?.action) {
             ACTION_REVOKE -> {
-                performRevoke(notifyServer = true)
+                performRevoke(notifyServer = true, byPatient = true)
                 return START_NOT_STICKY
+            }
+            ACTION_APP_BACKGROUNDED -> {
+                handleUserLeftApp()
             }
             ACTION_STOP_SELF_TEST -> {
                 patientSelfTestActive = false
@@ -258,10 +291,17 @@ class MonitoringForegroundService : LifecycleService() {
                 doctorCameraLens = if (intent.getStringExtra(EXTRA_CAMERA) == "front") "front" else "rear"
                 reconcileCameraAndSessions()
             }
+            ACTION_START_IDLE -> {
+                store.getToken()?.let { tok ->
+                    if (realtime?.isConnected() != true) realtime?.connect(tok)
+                }
+                reconcileCameraAndSessions()
+            }
             ACTION_START_MODE -> {
                 val raw = intent.getStringExtra(EXTRA_MODE) ?: MonitoringMode.HEARTBEAT.apiValue
                 val nextMode = MonitoringMode.entries.firstOrNull { it.apiValue == raw } ?: MonitoringMode.HEARTBEAT
                 store.setRevoked(false)
+                store.setPatientRevoked(false)
                 store.setLastMonitoringMode(nextMode)
                 when (nextMode) {
                     MonitoringMode.HEARTBEAT -> {
@@ -415,7 +455,7 @@ class MonitoringForegroundService : LifecycleService() {
 
                 val resSelector = ResolutionSelector.Builder()
                     .setResolutionStrategy(
-                        ResolutionStrategy(Size(480, 360), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                        ResolutionStrategy(Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
                     )
                     .build()
 
@@ -425,6 +465,7 @@ class MonitoringForegroundService : LifecycleService() {
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .build()
                 analysis.setAnalyzer(analysisExecutor) { proxy -> processYuvFrame(proxy) }
+                analysisUseCase = analysis
 
                 val camera = provider.bindToLifecycle(this, selector, preview, analysis)
                 activeCameraObj = camera
@@ -459,7 +500,7 @@ class MonitoringForegroundService : LifecycleService() {
 
                 pendingWatchId?.let { wid ->
                     pendingWatchId = null
-                    webrtc?.startOffer(wid)
+                    webrtc?.startOffer(wid, lastIceServers)
                 }
             }.onFailure { err ->
                 reportCameraError(lens, "Camera error: ${err.message ?: "unavailable"}")
@@ -498,8 +539,13 @@ class MonitoringForegroundService : LifecycleService() {
 
     private fun unbindCamera() {
         torchTimerJob?.cancel()
+        torchStartMs = 0L
         runCatching { activeCameraObj?.cameraControl?.enableTorch(false) }
+        runCatching { analysisUseCase?.clearAnalyzer() }
+        runCatching { previewUseCase?.setSurfaceProvider(null) }
         runCatching { cameraProvider?.unbindAll() }
+        analysisUseCase = null
+        previewUseCase = null
         activeCameraObj = null
         boundLens = "none"
         boundTorch = false
@@ -728,15 +774,15 @@ class MonitoringForegroundService : LifecycleService() {
         yuv.compressToJpeg(Rect(0, 0, w, h), 55, fullOut)
         val raw = fullOut.toByteArray()
         val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return
-        val scaled = if (bmp.width > 320) {
-            val th = (bmp.height * 320 / bmp.width).coerceAtLeast(1)
-            Bitmap.createScaledBitmap(bmp, 320, th, true).also { bmp.recycle() }
+        val scaled = if (bmp.width > 480) {
+            val th = (bmp.height * 480 / bmp.width).coerceAtLeast(1)
+            Bitmap.createScaledBitmap(bmp, 480, th, true).also { bmp.recycle() }
         } else bmp
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 48, out)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 60, out)
         scaled.recycle()
         val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-        if (b64.length < 175_000) {
+        if (b64.length < 250_000) {
             realtime?.send(JSONObject().put("type", "frame").put("camera", camera).put("jpeg_b64", b64))
         }
     }
@@ -816,6 +862,33 @@ class MonitoringForegroundService : LifecycleService() {
         )
     }
 
+    private fun parseIceServers(arr: JSONArray?): List<PeerConnection.IceServer> {
+        arr ?: return emptyList()
+        val out = ArrayList<PeerConnection.IceServer>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val urlsList = ArrayList<String>()
+            val uArr = obj.optJSONArray("urls")
+            if (uArr != null) {
+                for (j in 0 until uArr.length()) {
+                    val u = uArr.optString(j)
+                    if (u.isNotBlank()) urlsList.add(u)
+                }
+            } else {
+                val single = obj.optString("urls").ifBlank { obj.optString("url") }
+                if (single.isNotBlank()) urlsList.add(single)
+            }
+            if (urlsList.isEmpty()) continue
+            val b = PeerConnection.IceServer.builder(urlsList)
+            val user = obj.optString("username")
+            val cred = obj.optString("credential")
+            if (user.isNotBlank()) b.setUsername(user)
+            if (cred.isNotBlank()) b.setPassword(cred)
+            out.add(b.createIceServer())
+        }
+        return out
+    }
+
     private fun handleRemoteCommand(msg: JSONObject) {
         val watchers = msg.optInt("watchers", -1)
         if (watchers >= 0) doctorWatchers = watchers
@@ -828,6 +901,7 @@ class MonitoringForegroundService : LifecycleService() {
             "watcher_count" -> {
                 doctorWatchers = msg.optInt("count", 0)
                 _state.update { it.copy(doctorWatching = doctorWatchers > 0 || doctorCameraActive) }
+                // Keep camera & stream active until doctor explicitly turns Camera OFF
                 if (doctorWatchers == 0 && !doctorCameraActive) webrtc?.closePeer()
             }
             "camera_on" -> {
@@ -835,13 +909,29 @@ class MonitoringForegroundService : LifecycleService() {
                     reportCameraError(doctorCameraLens, "Monitoring is revoked on this tablet")
                     return
                 }
+                val incomingIce = parseIceServers(msg.optJSONArray("ice_servers"))
+                if (incomingIce.isNotEmpty()) lastIceServers = incomingIce
+                val wid = msg.optString("watch_id").takeIf { it.isNotBlank() }
+                val targetCam = msg.optString("camera").takeIf { it == "front" || it == "rear" }
+                val lensChanging = targetCam != null && targetCam != boundLens && boundLens != "none"
                 doctorCameraActive = true
                 doctorWatchers = maxOf(1, doctorWatchers)
-                msg.optString("camera").takeIf { it == "front" || it == "rear" }?.let { doctorCameraLens = it }
+                if (targetCam != null) doctorCameraLens = targetCam
+                if (wid != null) {
+                    if (boundLens != "none" && activeCameraObj != null && !lensChanging) {
+                        if (webrtc?.hasActivePeer() != true) {
+                            webrtc?.startOffer(wid, lastIceServers)
+                        }
+                    } else {
+                        pendingWatchId = wid
+                    }
+                }
                 reconcileCameraAndSessions()
             }
             "camera_off" -> {
                 doctorCameraActive = false
+                doctorWatchers = 0
+                pendingWatchId = null
                 webrtc?.closePeer()
                 reconcileCameraAndSessions()
             }
@@ -854,6 +944,8 @@ class MonitoringForegroundService : LifecycleService() {
                     sendWsState("session_state")
                     return
                 }
+                val wid = msg.optString("watch_id").takeIf { it.isNotBlank() }
+                if (wid != null && webrtc?.hasActivePeer() != true) pendingWatchId = wid
                 reconcileCameraAndSessions()
             }
             "heartbeat_start" -> {
@@ -872,10 +964,12 @@ class MonitoringForegroundService : LifecycleService() {
             "webrtc_watch" -> {
                 val wid = msg.optString("watch_id")
                 if (wid.isBlank() || store.isRevoked()) return
+                val incomingIce = parseIceServers(msg.optJSONArray("ice_servers"))
+                if (incomingIce.isNotEmpty()) lastIceServers = incomingIce
                 doctorWatchers = maxOf(1, doctorWatchers)
                 doctorCameraActive = true
                 if (boundLens != "none" && activeCameraObj != null) {
-                    webrtc?.startOffer(wid)
+                    webrtc?.startOffer(wid, lastIceServers)
                 } else {
                     pendingWatchId = wid
                     reconcileCameraAndSessions()
@@ -895,12 +989,20 @@ class MonitoringForegroundService : LifecycleService() {
                 webrtc?.closePeer()
             }
             "request_status" -> sendWsState("session_state")
-            "revoke_monitoring" -> performRevoke(notifyServer = false)
+            "restore_monitoring" -> {
+                if (!store.isPatientRevoked()) {
+                    store.setRevoked(false)
+                    _state.update { it.copy(monitoringRevoked = false, cameraError = null, statusMessage = "Pulso ready for doctor connection") }
+                    sendWsState("session_state")
+                }
+            }
+            "revoke_monitoring" -> performRevoke(notifyServer = false, byPatient = false)
         }
     }
 
-    private fun performRevoke(notifyServer: Boolean) {
+    private fun performRevoke(notifyServer: Boolean, byPatient: Boolean = true) {
         store.setRevoked(true)
+        if (byPatient) store.setPatientRevoked(true)
         store.setLastMonitoringMode(MonitoringMode.IDLE)
         doctorCameraActive = false
         doctorHeartbeatActive = false
@@ -925,12 +1027,17 @@ class MonitoringForegroundService : LifecycleService() {
                 statusMessage = "Monitoring revoked"
             )
         }
-        realtime?.send(JSONObject().put("type", "revoked"))
-        if (notifyServer) {
-            store.getToken()?.let { tok -> lifecycleScope.launch { api.revokeMonitoring(tok) } }
+        if (byPatient) {
+            realtime?.send(JSONObject().put("type", "revoked"))
+            if (notifyServer) {
+                store.getToken()?.let { tok -> lifecycleScope.launch { api.revokeMonitoring(tok) } }
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        } else {
+            ensureForeground("Monitoring paused by doctor (camera OFF)")
+            sendWsState("session_state")
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     private fun startHeartbeatLoop() {
@@ -974,10 +1081,20 @@ class MonitoringForegroundService : LifecycleService() {
             .addAction(0, "Revoke", revokeIntent)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+            val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            if (hasCam) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        handleUserLeftApp()
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun acquireWakeLock() {

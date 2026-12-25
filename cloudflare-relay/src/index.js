@@ -1,8 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 
 const API_BASE = "https://qjmtuhnhrrdzshzkaowi.supabase.co/functions/v1/pulso-hospital-api";
-const FRAME_MAX_B64 = 180_000;
-const FRAME_MIN_INTERVAL_MS = 280; // ~3 FPS max smooth fallback when WebRTC unavailable
+const FRAME_MAX_B64 = 260_000;
+const FRAME_MIN_INTERVAL_MS = 50; // Flood guard only; avoid dropping cellular-jittered fallback frames
+const OFFLINE_GRACE_MS = 4500;
+const STUN_SERVERS = [
+  { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
+];
 const ALLOWED_ORIGINS = new Set([
   "https://pulso-hospital-admin.netlify.app",
   "https://pulso-monitor.netlify.app",
@@ -38,6 +42,7 @@ function isJpegBase64(b64) {
 }
 
 const DOCTOR_COMMANDS = new Set([
+  "watch_enter",
   "camera_on",
   "camera_off",
   "camera_switch",
@@ -48,6 +53,7 @@ const DOCTOR_COMMANDS = new Set([
   "webrtc_ice",
   "webrtc_close",
   "revoke_monitoring",
+  "restore_monitoring",
   "request_status",
   "request_snapshot",
 ]);
@@ -56,6 +62,7 @@ export class HospitalRelay extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'));
+    this.lastFrameMs = new Map();
   }
 
   getMeta(ws) {
@@ -68,14 +75,72 @@ export class HospitalRelay extends DurableObject {
 
   allSockets() { return this.ctx.getWebSockets(); }
 
-  broadcastDoctors(msg) {
+  broadcastDoctors(msg, watchingPatientId = null) {
     const payload = JSON.stringify(msg);
     for (const ws of this.allSockets()) {
       const m = this.getMeta(ws);
-      if (m && m.role === "doctor") {
-        try { ws.send(payload); } catch {}
+      if (!m || m.role !== "doctor") continue;
+      if (watchingPatientId && m.watching_patient_id !== watchingPatientId) continue;
+      try { ws.send(payload); } catch {}
+    }
+  }
+
+  countOtherDeviceSockets(patientId, excludeWs) {
+    let n = 0;
+    for (const ws of this.allSockets()) {
+      if (ws === excludeWs) continue;
+      const m = this.getMeta(ws);
+      if (m && m.role === "device" && m.patient_id === patientId && !m.superseded) n++;
+    }
+    return n;
+  }
+
+  async cancelPendingOffline(patientId) {
+    const map = (await this.ctx.storage.get("pending_offline")) || {};
+    if (map[patientId]) {
+      delete map[patientId];
+      await this.ctx.storage.put("pending_offline", map);
+    }
+  }
+
+  async scheduleOfflineGrace(patientId, deviceId) {
+    const map = (await this.ctx.storage.get("pending_offline")) || {};
+    const dueAt = Date.now() + OFFLINE_GRACE_MS;
+    map[patientId] = { deviceId, dueAt };
+    await this.ctx.storage.put("pending_offline", map);
+    const earliest = Math.min(...Object.values(map).map((x) => x.dueAt));
+    await this.ctx.storage.setAlarm(earliest);
+  }
+
+  async alarm() {
+    const map = (await this.ctx.storage.get("pending_offline")) || {};
+    const now = Date.now();
+    let changed = false;
+    let nextDue = Infinity;
+    for (const [patientId, entry] of Object.entries(map)) {
+      if (entry.dueAt <= now) {
+        delete map[patientId];
+        changed = true;
+        if (this.countOtherDeviceSockets(patientId, null) === 0) {
+          this.broadcastDoctors({
+            type: "device_status",
+            patient_id: patientId,
+            device_id: entry.deviceId,
+            online: false,
+            active_camera: "none",
+            monitoring_active: false,
+            doctor_camera_active: false,
+            doctor_heartbeat_active: false,
+            patient_selftest_active: false,
+            ts: new Date().toISOString(),
+          });
+        }
+      } else {
+        nextDue = Math.min(nextDue, entry.dueAt);
       }
     }
+    if (changed) await this.ctx.storage.put("pending_offline", map);
+    if (Number.isFinite(nextDue)) await this.ctx.storage.setAlarm(nextDue);
   }
 
   sendToPatient(patientId, msg) {
@@ -137,10 +202,24 @@ export class HospitalRelay extends DurableObject {
     const [client, server] = Object.values(pair);
 
     if (role === "device") {
+      const newPid = request.headers.get("x-pulso-patient-id");
+      const newDid = request.headers.get("x-pulso-device-id");
+      await this.cancelPendingOffline(newPid);
+
+      // Supersede older sockets cleanly so reconnects never emit spurious Offline drops
+      for (const oldWs of this.allSockets()) {
+        const oldMeta = this.getMeta(oldWs);
+        if (oldMeta && oldMeta.role === "device" && oldMeta.patient_id === newPid && oldMeta.device_id === newDid) {
+          oldMeta.superseded = true;
+          this.setMeta(oldWs, oldMeta);
+          try { oldWs.close(4001, "superseded"); } catch {}
+        }
+      }
+
       const meta = {
         role: "device",
-        patient_id: request.headers.get("x-pulso-patient-id"),
-        device_id: request.headers.get("x-pulso-device-id"),
+        patient_id: newPid,
+        device_id: newDid,
         active_camera: request.headers.get("x-pulso-camera") || "none",
         monitoring_mode: request.headers.get("x-pulso-mode") || "idle",
         monitoring_active: request.headers.get("x-pulso-active") === "true",
@@ -153,7 +232,7 @@ export class HospitalRelay extends DurableObject {
         has_torch: request.headers.get("x-pulso-torch") !== "false",
         concurrent_cameras: request.headers.get("x-pulso-concurrent") === "true",
         last_seen_ms: Date.now(),
-        last_frame_ms: 0,
+        superseded: false,
       };
       this.ctx.acceptWebSocket(server, ["device", "p:" + meta.patient_id]);
       this.setMeta(server, meta);
@@ -243,7 +322,12 @@ export class HospitalRelay extends DurableObject {
           ts: new Date().toISOString(),
         });
         if (msg.type === "heartbeat") ws.send(JSON.stringify({ type: "ack", server_time: new Date().toISOString() }));
-      } else if (msg.type === "reading" || msg.type === "bp" || msg.type === "webrtc_offer" || msg.type === "webrtc_ice") {
+      } else if (msg.type === "webrtc_offer" || msg.type === "webrtc_ice") {
+        this.broadcastDoctors(
+          { ...msg, patient_id: meta.patient_id, device_id: meta.device_id, ts: msg.ts || new Date().toISOString() },
+          meta.patient_id,
+        );
+      } else if (msg.type === "reading" || msg.type === "bp") {
         this.broadcastDoctors({ ...msg, patient_id: meta.patient_id, device_id: meta.device_id, ts: msg.ts || new Date().toISOString() });
       } else if (msg.type === "mood") {
         this.broadcastDoctors({ ...msg, type: "mood", patient_id: meta.patient_id, device_id: meta.device_id, is_experimental: true, ts: msg.ts || new Date().toISOString() });
@@ -275,18 +359,21 @@ export class HospitalRelay extends DurableObject {
           ts: new Date().toISOString(),
         });
       } else if (msg.type === "frame") {
-        if (now - (meta.last_frame_ms || 0) < FRAME_MIN_INTERVAL_MS) return;
+        const lastMs = this.lastFrameMs.get(meta.patient_id) || 0;
+        if (now - lastMs < FRAME_MIN_INTERVAL_MS) return;
         if (!isJpegBase64(msg.jpeg_b64)) return;
-        meta.last_frame_ms = now;
-        this.setMeta(ws, meta);
-        this.broadcastDoctors({
-          type: "frame",
-          patient_id: meta.patient_id,
-          device_id: meta.device_id,
-          camera: msg.camera === "front" ? "front" : "rear",
-          jpeg_b64: msg.jpeg_b64,
-          ts: new Date().toISOString(),
-        });
+        this.lastFrameMs.set(meta.patient_id, now);
+        this.broadcastDoctors(
+          {
+            type: "frame",
+            patient_id: meta.patient_id,
+            device_id: meta.device_id,
+            camera: msg.camera === "front" ? "front" : "rear",
+            jpeg_b64: msg.jpeg_b64,
+            ts: new Date().toISOString(),
+          },
+          meta.patient_id,
+        );
       } else if (msg.type === "revoked") {
         meta.monitoring_active = false;
         meta.doctor_camera_active = false;
@@ -315,19 +402,20 @@ export class HospitalRelay extends DurableObject {
         if (prev) this.sendToPatient(prev, { type: "watcher_count", count: this.countWatchers(prev) });
         return;
       }
+      if (msg.type === "watch_enter" && targetPatient) {
+        meta.watching_patient_id = targetPatient;
+        this.setMeta(ws, meta);
+        this.sendToPatient(targetPatient, { type: "watcher_count", count: this.countWatchers(targetPatient) });
+        return;
+      }
       if (!targetPatient || !DOCTOR_COMMANDS.has(msg.type)) return;
 
-      if (msg.type === "webrtc_watch" || msg.type === "camera_on") {
+      if (msg.type === "webrtc_watch" || msg.type === "camera_on" || msg.type === "camera_switch") {
         const prev = meta.watching_patient_id;
         meta.watching_patient_id = targetPatient;
         this.setMeta(ws, meta);
         if (prev && prev !== targetPatient) {
           this.sendToPatient(prev, { type: "watcher_count", count: this.countWatchers(prev) });
-        }
-      } else if (msg.type === "webrtc_close" || msg.type === "camera_off") {
-        if (meta.watching_patient_id === targetPatient) {
-          meta.watching_patient_id = null;
-          this.setMeta(ws, meta);
         }
       }
 
@@ -358,21 +446,12 @@ export class HospitalRelay extends DurableObject {
     }
   }
 
-  async webSocketClose(ws) {
+  async webSocketClose(ws, code) {
     const meta = this.getMeta(ws);
     if (meta && meta.role === "device") {
-      this.broadcastDoctors({
-        type: "device_status",
-        patient_id: meta.patient_id,
-        device_id: meta.device_id,
-        online: false,
-        active_camera: "none",
-        monitoring_active: false,
-        doctor_camera_active: false,
-        doctor_heartbeat_active: false,
-        patient_selftest_active: false,
-        ts: new Date().toISOString(),
-      });
+      if (meta.superseded || code === 4001) return;
+      if (this.countOtherDeviceSockets(meta.patient_id, ws) > 0) return;
+      await this.scheduleOfflineGrace(meta.patient_id, meta.device_id);
     } else if (meta && meta.role === "doctor" && meta.watching_patient_id) {
       const prev = meta.watching_patient_id;
       meta.watching_patient_id = null;
@@ -392,7 +471,48 @@ export default {
     const origin = request.headers.get("origin");
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(origin) });
     if (url.pathname === "/" || url.pathname === "/health") {
-      return new Response(JSON.stringify({ ok: true, service: "pulso-hospital-relay", version: "2.0.0", ws_endpoints: ["/ws/device", "/ws/doctor"], api_base: API_BASE, time: new Date().toISOString() }), { headers: { "Content-Type": "application/json", ...corsHeaders(origin) } });
+      return new Response(JSON.stringify({ ok: true, service: "pulso-hospital-relay", version: "2.1.0", ws_endpoints: ["/ws/device", "/ws/doctor"], turn_endpoint: "/turn-credentials", api_base: API_BASE, time: new Date().toISOString() }), { headers: { "Content-Type": "application/json", ...corsHeaders(origin) } });
+    }
+    if (url.pathname === "/turn-credentials" && (request.method === "GET" || request.method === "POST")) {
+      if (origin && !isAllowedOrigin(origin)) return new Response("Origin forbidden", { status: 403, headers: corsHeaders(origin) });
+      const authHeader = request.headers.get("authorization") || "";
+      const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : (url.searchParams.get("token") || "");
+      if (!token) return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401, headers: { "Content-Type": "application/json", ...corsHeaders(origin) } });
+      const check = await fetch(API_BASE + "/api/admin/me", { headers: { authorization: "Bearer " + token } });
+      if (check.status === 403) return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403, headers: { "Content-Type": "application/json", ...corsHeaders(origin) } });
+      if (!check.ok) return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401, headers: { "Content-Type": "application/json", ...corsHeaders(origin) } });
+      const info = await check.json();
+      if (!info?.admin) return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403, headers: { "Content-Type": "application/json", ...corsHeaders(origin) } });
+
+      let iceServers = [...STUN_SERVERS];
+      let turnEnabled = false;
+      if (env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN) {
+        try {
+          const cfRes = await fetch(
+            `https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate-ice-servers`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ ttl: 14400 }),
+            },
+          );
+          if (cfRes.ok) {
+            const payload = await cfRes.json();
+            if (Array.isArray(payload?.iceServers) && payload.iceServers.length > 0) {
+              iceServers = [...STUN_SERVERS, ...payload.iceServers];
+              turnEnabled = true;
+            }
+          }
+        } catch {
+          // Graceful STUN fallback if TURN credential generation transiently fails
+        }
+      }
+      return new Response(JSON.stringify({ iceServers, turnEnabled, ttl: 14400 }), {
+        headers: { "Content-Type": "application/json", ...corsHeaders(origin) },
+      });
     }
     if (url.pathname === "/ws/device") {
       const token = url.searchParams.get("token") || "";

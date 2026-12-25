@@ -397,6 +397,11 @@ Deno.serve(async (req: Request) => {
             has_rear_camera: b.has_rear_camera !== false,
             has_torch: b.has_torch !== false,
             concurrent_cameras: b.concurrent_cameras === true,
+            monitoring_revoked: false,
+            monitoring_active: false,
+            monitoring_mode: "idle",
+            active_camera: "none",
+            last_error: null,
             last_seen_at: new Date().toISOString(),
           },
           { onConflict: "patient_id,device_key" },
@@ -733,6 +738,22 @@ Deno.serve(async (req: Request) => {
       return json({ logs: data ?? [] }, 200, origin);
     }
 
+    if (req.method === "POST" && route === "/api/admin/patients/reset-all") {
+      const b = await safeJson(req);
+      if (b.confirm !== "RESET_ALL_PATIENTS") {
+        return json({ error: "Confirmation token RESET_ALL_PATIENTS required" }, 400, origin);
+      }
+      const { error: delAuditErr } = await supabase.from("hospital_audit_logs").delete().neq("id", 0);
+      if (delAuditErr) return json({ error: delAuditErr.message }, 500, origin);
+      const { error: delPatErr } = await supabase
+        .from("hospital_patients")
+        .delete()
+        .neq("id", "00000000-0000-0000-0000-000000000000");
+      if (delPatErr) return json({ error: delPatErr.message }, 500, origin);
+      await logAudit(supabase, "admin", adminAuth.userId, null, "admin.reset_all_patients");
+      return json({ deleted: true }, 200, origin);
+    }
+
     if (req.method === "POST" && route === "/api/webrtc/watch") {
       const b = await safeJson(req);
       const patientId = cleanStr(b.patient_id, 64);
@@ -810,7 +831,7 @@ Deno.serve(async (req: Request) => {
       return json({ patients: enriched, server_time: new Date().toISOString() }, 200, origin);
     }
 
-    const patMatch = route.match(/^\/api\/patients\/([0-9a-f-]{36})(\/(bp|camera|revoke))?$/i);
+    const patMatch = route.match(/^\/api\/patients\/([0-9a-f-]{36})(\/(bp|camera|revoke|restore))?$/i);
     if (patMatch) {
       const patientId = patMatch[1]!;
       const sub = patMatch[3] ?? null;
@@ -903,6 +924,28 @@ Deno.serve(async (req: Request) => {
           .eq("status", "open");
         await logAudit(supabase, "admin", adminAuth.userId, patientId, "monitoring.revoked_by_doctor");
         return json({ revoked: true }, 200, origin);
+      }
+
+      if (sub === "restore" && req.method === "POST") {
+        const { data: revAudit } = await supabase
+          .from("hospital_audit_logs")
+          .select("action")
+          .eq("patient_id", patientId)
+          .in("action", ["monitoring.revoked_by_doctor", "monitoring.revoked_by_patient"])
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        await supabase
+          .from("hospital_devices")
+          .update({ monitoring_revoked: false, last_error: null })
+          .eq("patient_id", patientId);
+        await logAudit(supabase, "admin", adminAuth.userId, patientId, "monitoring.restored_by_doctor", {
+          last_revoked_by: revAudit?.action ?? null,
+        });
+        return json({
+          restored: true,
+          last_revoked_by: revAudit?.action === "monitoring.revoked_by_patient" ? "patient" : "doctor",
+        }, 200, origin);
       }
     }
 

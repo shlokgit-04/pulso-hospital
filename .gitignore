@@ -10,4 +10,7 @@ android/app/build/
 android/local.properties
 *.jks
 *.keystore
+*.p12
+.netlify/
+admin/.netlify/
 release-assets/

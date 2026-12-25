@@ -9,16 +9,19 @@ import {
 } from '@clerk/react';
 import {
   Activity,
+  CameraOff,
   FileClock,
   HeartPulse,
   RefreshCw,
   Search,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuditModal } from './components/AuditModal';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { FullScreenCameraMonitor, type StreamStats } from './components/FullScreenCameraMonitor';
-import { CONFIG, RTC_CONFIG } from './config';
+import { CONFIG, DEFAULT_ICE_SERVERS, fetchIceServers } from './config';
 import { adminApi } from './lib/api';
 import type {
   AuditLogRow,
@@ -57,6 +60,8 @@ const EMPTY_STATS: StreamStats = {
   fps: 0,
   bitrateKbps: 0,
   rttMs: null,
+  jitterBufferMs: null,
+  candidateType: null,
   quality: 'Idle',
   resolution: null,
 };
@@ -110,19 +115,55 @@ function DoctorConsole() {
   const [camSwitching, setCamSwitching] = useState(false);
   const [camError, setCamError] = useState<string | null>(null);
   const [resourceNote, setResourceNote] = useState<string | null>(null);
-  const [fallbackFrame, setFallbackFrame] = useState<string | null>(null);
+  const [restoreNote, setRestoreNote] = useState<string | null>(null);
+  const [hasFallbackFrame, setHasFallbackFrame] = useState(false);
+  const [turnEnabled, setTurnEnabled] = useState(false);
   const [transport, setTransport] = useState<'connecting' | 'webrtc' | 'fallback' | 'idle'>('idle');
   const [streamStats, setStreamStats] = useState<StreamStats>(EMPTY_STATS);
   const [presenceMap, setPresenceMap] = useState<Record<string, PresenceEntry>>({});
+  const [resetDialogOpen, setResetDialogOpen] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const watchIdRef = useRef<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const fallbackSinkRef = useRef<((jpegB64: string | null) => void) | null>(null);
   const selectedIdRef = useRef<string | null>(null);
+  const doctorCamRef = useRef(false);
+  const optimisticCamRef = useRef<{ active: boolean; until: number } | null>(null);
+  const offlineTimersRef = useRef<Map<string, number>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const remoteDescSetRef = useRef<Map<string, boolean>>(new Map());
+  const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
+  const iceFetchedAtRef = useRef<number>(0);
+  const lastWatchRetryAtRef = useRef<number>(0);
   const prevBytesRef = useRef<{ bytes: number; ts: number; frames: number } | null>(null);
   const statsTimerRef = useRef<number | null>(null);
+
   useEffect(() => { selectedIdRef.current = selectedId; }, [selectedId]);
+  useEffect(() => { doctorCamRef.current = doctorCameraActive; }, [doctorCameraActive]);
+
+  const registerFallbackSink = useCallback((sink: ((jpegB64: string | null) => void) | null) => {
+    fallbackSinkRef.current = sink;
+  }, []);
+
+  const clearFallbackDisplay = useCallback(() => {
+    setHasFallbackFrame(false);
+    fallbackSinkRef.current?.(null);
+  }, []);
+
+  const ensureFreshIceServers = useCallback(async () => {
+    if (Date.now() - iceFetchedAtRef.current < 3_600_000 && iceServersRef.current.length > 1) {
+      return iceServersRef.current;
+    }
+    const tok = await getTokenRef.current();
+    const { iceServers, turnEnabled: turnOk } = await fetchIceServers(tok);
+    iceServersRef.current = iceServers;
+    iceFetchedAtRef.current = Date.now();
+    setTurnEnabled(turnOk);
+    return iceServers;
+  }, []);
 
   const stopStatsTimer = useCallback(() => {
     if (statsTimerRef.current !== null) {
@@ -138,14 +179,28 @@ function DoctorConsole() {
     statsTimerRef.current = window.setInterval(async () => {
       if (pc.connectionState !== 'connected') return;
       try {
+        // Keep Chromium jitter buffer target locked near 0ms for low latency
+        for (const recv of pc.getReceivers()) {
+          if (recv.track?.kind === 'video') {
+            const r = recv as RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number | null };
+            if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
+            if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;
+          }
+        }
+
         const report = await pc.getStats();
         let bytes = 0;
         let frames = 0;
         let fps = 0;
         let rttMs: number | null = null;
+        let jitterBufferMs: number | null = null;
+        let candidateType: string | null = null;
+        let localCandidateId: string | null = null;
         let resolution: string | null = null;
         let packetsLost = 0;
         let packetsReceived = 0;
+        let jbDelay = 0;
+        let jbEmitted = 0;
 
         report.forEach((stat) => {
           if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
@@ -154,13 +209,27 @@ function DoctorConsole() {
             if (typeof stat.framesPerSecond === 'number') fps = Math.round(stat.framesPerSecond);
             packetsLost = Number(stat.packetsLost || 0);
             packetsReceived = Number(stat.packetsReceived || 0);
+            jbDelay = Number((stat as unknown as Record<string, unknown>).jitterBufferDelay || 0);
+            jbEmitted = Number((stat as unknown as Record<string, unknown>).jitterBufferEmittedCount || 0);
             if (stat.frameWidth && stat.frameHeight) {
               resolution = `${stat.frameWidth}×${stat.frameHeight}`;
             }
-          } else if (stat.type === 'candidate-pair' && stat.state === 'succeeded' && typeof stat.currentRoundTripTime === 'number') {
-            rttMs = Math.round(stat.currentRoundTripTime * 1000);
+          } else if (stat.type === 'candidate-pair' && stat.state === 'succeeded') {
+            if (typeof stat.currentRoundTripTime === 'number') {
+              rttMs = Math.round(stat.currentRoundTripTime * 1000);
+            }
+            if (typeof stat.localCandidateId === 'string') {
+              localCandidateId = stat.localCandidateId;
+            }
           }
         });
+        if (localCandidateId) {
+          const cand = report.get(localCandidateId) as { candidateType?: string } | undefined;
+          if (cand?.candidateType) candidateType = cand.candidateType;
+        }
+        if (jbEmitted > 0 && jbDelay > 0) {
+          jitterBufferMs = Math.round((jbDelay / jbEmitted) * 1000);
+        }
 
         const now = Date.now();
         let bitrateKbps = 0;
@@ -180,7 +249,7 @@ function DoctorConsole() {
               ? 'Fair'
               : 'Poor';
 
-        setStreamStats({ fps, bitrateKbps, rttMs, quality, resolution });
+        setStreamStats({ fps, bitrateKbps, rttMs, jitterBufferMs, candidateType, quality, resolution });
       } catch {
         // ignore transient stats errors
       }
@@ -190,11 +259,16 @@ function DoctorConsole() {
   const closePeer = useCallback((notifyLeave = false) => {
     stopStatsTimer();
     const pid = selectedIdRef.current;
-    if (watchIdRef.current && pid && wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'webrtc_close', patient_id: pid, watch_id: watchIdRef.current }));
+    const oldWid = watchIdRef.current;
+    if (oldWid && pid && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'webrtc_close', patient_id: pid, watch_id: oldWid }));
     }
     if (notifyLeave && wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'watch_leave' }));
+    }
+    if (oldWid) {
+      pendingIceRef.current.delete(oldWid);
+      remoteDescSetRef.current.delete(oldWid);
     }
     watchIdRef.current = null;
     if (pcRef.current) {
@@ -226,40 +300,55 @@ function DoctorConsole() {
     }
   }, []);
 
-  const startWebRtcWatch = useCallback((patientId: string) => {
+  const startWebRtcWatch = useCallback(async (patientId: string) => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     closePeer(false);
     const watchId = `w_${crypto.randomUUID().replace(/-/g, '')}`;
     watchIdRef.current = watchId;
+    pendingIceRef.current.set(watchId, []);
+    remoteDescSetRef.current.set(watchId, false);
     setTransport('connecting');
     setCamError(null);
     setDoctorCameraActive(true);
-    ws.send(JSON.stringify({ type: 'webrtc_watch', patient_id: patientId, watch_id: watchId }));
-  }, [closePeer]);
+    optimisticCamRef.current = { active: true, until: Date.now() + 4500 };
+    const iceServers = await ensureFreshIceServers();
+    if (wsRef.current?.readyState === WebSocket.OPEN && selectedIdRef.current === patientId && watchIdRef.current === watchId) {
+      wsRef.current.send(JSON.stringify({ type: 'webrtc_watch', patient_id: patientId, watch_id: watchId, ice_servers: iceServers }));
+    }
+  }, [closePeer, ensureFreshIceServers]);
 
   const openPatient = useCallback(async (id: string) => {
     closePeer(false);
     setSelectedId(id);
-    setFallbackFrame(null);
+    clearFallbackDisplay();
     setCamError(null);
     setResourceNote(null);
+    setRestoreNote(null);
     setTransport('idle');
     setLiveWaveform([]);
-    setDoctorHeartbeatActive(false); // Heartbeat HUD starts OFF by default — camera ONLY!
-    setDoctorCameraActive(true);     // Full-screen camera opens immediately!
+    setDoctorHeartbeatActive(false); // Heartbeat HUD starts OFF by default
+    optimisticCamRef.current = null;
+
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'watch_enter', patient_id: id }));
+    }
+
     try {
       const d = await adminApi.getPatient(() => getTokenRef.current(), id);
       setDetail(d);
       const prim = d.devices[0];
-      setLiveCamera(prim?.active_camera ?? 'none');
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        startWebRtcWatch(id);
+      const live = presenceMap[id];
+      const camIsAlreadyOn = Boolean(live?.doctor_camera_active || prim?.monitoring_active);
+      setLiveCamera(live?.active_camera ?? prim?.active_camera ?? 'none');
+      setDoctorCameraActive(camIsAlreadyOn);
+      if (camIsAlreadyOn && !prim?.monitoring_revoked && wsRef.current?.readyState === WebSocket.OPEN) {
+        void startWebRtcWatch(id);
       }
     } catch {
       setDetail(null);
     }
-  }, [closePeer, startWebRtcWatch]);
+  }, [clearFallbackDisplay, closePeer, presenceMap, startWebRtcWatch]);
 
   const handleOffer = useCallback(async (msg: { patient_id: string; watch_id: string; sdp: RTCSessionDescriptionInit }) => {
     if (msg.patient_id !== selectedIdRef.current) return;
@@ -269,14 +358,19 @@ function DoctorConsole() {
     if (pcRef.current) {
       try { pcRef.current.close(); } catch { /* ignore */ }
     }
-    watchIdRef.current = msg.watch_id;
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const watchId = msg.watch_id;
+    watchIdRef.current = watchId;
+    remoteDescSetRef.current.set(watchId, false);
+    const iceServers = await ensureFreshIceServers();
+    if (msg.patient_id !== selectedIdRef.current) return;
+
+    const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 4 });
     pcRef.current = pc;
 
     pc.ontrack = (ev) => {
-      // Minimize browser video playback buffer for ultra-low latency
-      const recv = ev.receiver as RTCRtpReceiver & { playoutDelayHint?: number };
+      const recv = ev.receiver as RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number | null };
       if (recv && 'playoutDelayHint' in recv) recv.playoutDelayHint = 0;
+      if (recv && 'jitterBufferTarget' in recv) recv.jitterBufferTarget = 0;
 
       const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       if (videoRef.current) {
@@ -291,7 +385,7 @@ function DoctorConsole() {
       ws.send(JSON.stringify({
         type: 'webrtc_ice',
         patient_id: msg.patient_id,
-        watch_id: msg.watch_id,
+        watch_id: watchId,
         candidate: ev.candidate.toJSON(),
       }));
     };
@@ -306,15 +400,22 @@ function DoctorConsole() {
     };
 
     await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+    remoteDescSetRef.current.set(watchId, true);
+    const queued = pendingIceRef.current.get(watchId) ?? [];
+    pendingIceRef.current.set(watchId, []);
+    for (const c of queued) {
+      await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+    }
+
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     ws.send(JSON.stringify({
       type: 'webrtc_answer',
       patient_id: msg.patient_id,
-      watch_id: msg.watch_id,
+      watch_id: watchId,
       sdp: answer,
     }));
-  }, [startStatsTimer, stopStatsTimer]);
+  }, [ensureFreshIceServers, startStatsTimer, stopStatsTimer]);
 
   // Connect Cloudflare Durable Object WebSocket relay
   useEffect(() => {
@@ -335,7 +436,11 @@ function DoctorConsole() {
         backoff = 1000;
         setWsOk(true);
         setWsReconnecting(false);
-        if (selectedIdRef.current) startWebRtcWatch(selectedIdRef.current);
+        void ensureFreshIceServers();
+        if (selectedIdRef.current) {
+          ws.send(JSON.stringify({ type: 'watch_enter', patient_id: selectedIdRef.current }));
+          if (doctorCamRef.current) void startWebRtcWatch(selectedIdRef.current);
+        }
       };
       ws.onclose = () => {
         setWsOk(false);
@@ -366,22 +471,56 @@ function DoctorConsole() {
           app_version: typeof d.app_version === 'string' ? d.app_version : null,
         });
 
+        const clearOfflineGrace = (id: string) => {
+          const t = offlineTimersRef.current.get(id);
+          if (t !== undefined) {
+            window.clearTimeout(t);
+            offlineTimersRef.current.delete(id);
+          }
+        };
+
+        if (pid && !(type === 'device_status' && msg.online === false)) {
+          clearOfflineGrace(pid);
+        }
+
         if (type === 'presence_snapshot' && Array.isArray(msg.devices)) {
           const next: Record<string, PresenceEntry> = {};
-          for (const d of msg.devices as Array<Record<string, unknown>>) next[String(d.patient_id)] = toPresence(d);
+          for (const d of msg.devices as Array<Record<string, unknown>>) {
+            const dp = String(d.patient_id);
+            clearOfflineGrace(dp);
+            next[dp] = toPresence(d);
+          }
           setPresenceMap(next);
         } else if ((type === 'device_status' || type === 'session_state') && pid) {
+          if (msg.online === false) {
+            if (!offlineTimersRef.current.has(pid)) {
+              const timerId = window.setTimeout(() => {
+                offlineTimersRef.current.delete(pid);
+                const offEntry = toPresence({ ...msg, online: false });
+                setPresenceMap((prev) => ({ ...prev, [pid]: offEntry }));
+                if (pid === selectedIdRef.current) {
+                  stopStatsTimer();
+                  setTransport('idle');
+                }
+              }, 3000);
+              offlineTimersRef.current.set(pid, timerId);
+            }
+            return;
+          }
           const entry = toPresence(msg);
           setPresenceMap((prev) => ({ ...prev, [pid]: entry }));
           if (pid === selectedIdRef.current) {
             if (msg.active_camera === 'front' || msg.active_camera === 'rear' || msg.active_camera === 'none') {
               setLiveCamera(msg.active_camera);
             }
-            if (typeof msg.doctor_camera_active === 'boolean') setDoctorCameraActive(msg.doctor_camera_active);
+            const opt = optimisticCamRef.current;
+            const guardActive = opt !== null && Date.now() < opt.until;
+            if (typeof msg.doctor_camera_active === 'boolean' && (!guardActive || msg.doctor_camera_active === opt?.active)) {
+              setDoctorCameraActive(msg.doctor_camera_active);
+            }
             if (typeof msg.doctor_heartbeat_active === 'boolean') setDoctorHeartbeatActive(msg.doctor_heartbeat_active);
             if (typeof msg.patient_selftest_active === 'boolean') setPatientSelfTestActive(msg.patient_selftest_active);
             setResourceNote(typeof msg.resource_note === 'string' ? msg.resource_note : null);
-            if (msg.online === false) { stopStatsTimer(); setTransport('idle'); }
           }
         } else if (type === 'reading' && pid) {
           const reading = {
@@ -441,7 +580,11 @@ function DoctorConsole() {
           setCamSwitching(false);
           setCamError(null);
           if (msg.camera === 'front' || msg.camera === 'rear' || msg.camera === 'none') setLiveCamera(msg.camera);
-          if (typeof msg.doctor_camera_active === 'boolean') setDoctorCameraActive(msg.doctor_camera_active);
+          const opt = optimisticCamRef.current;
+          const guardActive = opt !== null && Date.now() < opt.until;
+          if (typeof msg.doctor_camera_active === 'boolean' && (!guardActive || msg.doctor_camera_active === opt?.active)) {
+            setDoctorCameraActive(msg.doctor_camera_active);
+          }
           if (typeof msg.doctor_heartbeat_active === 'boolean') setDoctorHeartbeatActive(msg.doctor_heartbeat_active);
           if (typeof msg.patient_selftest_active === 'boolean') setPatientSelfTestActive(msg.patient_selftest_active);
           setResourceNote(typeof msg.resource_note === 'string' ? msg.resource_note : null);
@@ -449,24 +592,35 @@ function DoctorConsole() {
           setCamSwitching(false);
           setCamError(String(msg.error || 'Requested camera operation unavailable'));
         } else if (type === 'frame' && pid === selectedIdRef.current && typeof msg.jpeg_b64 === 'string') {
-          setFallbackFrame(`data:image/jpeg;base64,${msg.jpeg_b64}`);
-          if (msg.camera === 'front' || msg.camera === 'rear') setLiveCamera(msg.camera);
-          setTransport((prev) => (prev === 'webrtc' ? prev : 'fallback'));
+          if (doctorCamRef.current) {
+            setHasFallbackFrame(true);
+            fallbackSinkRef.current?.(msg.jpeg_b64);
+            if (msg.camera === 'front' || msg.camera === 'rear') setLiveCamera(msg.camera);
+            setTransport((prev) => (prev === 'webrtc' ? prev : 'fallback'));
+          }
         } else if (type === 'webrtc_offer' && msg.sdp) {
           void handleOffer({
             patient_id: pid,
             watch_id: String(msg.watch_id || ''),
             sdp: msg.sdp as RTCSessionDescriptionInit,
           });
-        } else if (type === 'webrtc_ice' && msg.candidate && pcRef.current) {
-          void pcRef.current.addIceCandidate(new RTCIceCandidate(msg.candidate as RTCIceCandidateInit)).catch(() => {});
+        } else if (type === 'webrtc_ice' && msg.candidate) {
+          const wid = String(msg.watch_id || '');
+          const candInit = msg.candidate as RTCIceCandidateInit;
+          if (pcRef.current && wid && wid === watchIdRef.current && remoteDescSetRef.current.get(wid)) {
+            void pcRef.current.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
+          } else if (wid) {
+            const list = pendingIceRef.current.get(wid) ?? [];
+            list.push(candInit);
+            pendingIceRef.current.set(wid, list.slice(-40));
+          }
         } else if (type === 'monitoring_revoked' && pid === selectedIdRef.current) {
           closePeer(false);
           setTransport('idle');
           setDoctorCameraActive(false);
           setDoctorHeartbeatActive(false);
           setLiveCamera('none');
-          setFallbackFrame(null);
+          clearFallbackDisplay();
           void loadOverview(true);
         }
       };
@@ -476,10 +630,27 @@ function DoctorConsole() {
     return () => {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
+      for (const tid of offlineTimersRef.current.values()) window.clearTimeout(tid);
+      offlineTimersRef.current.clear();
       closePeer(true);
       wsRef.current?.close();
     };
-  }, [isLoaded, clientAllowed, closePeer, handleOffer, loadOverview, startWebRtcWatch, stopStatsTimer]);
+  }, [clearFallbackDisplay, closePeer, ensureFreshIceServers, handleOffer, isLoaded, clientAllowed, loadOverview, startWebRtcWatch, stopStatsTimer]);
+
+  // Automatic WebRTC upgrade/recovery while Camera ON is active without flipping camera off
+  useEffect(() => {
+    if (!selectedId || !doctorCameraActive) return;
+    if (transport === 'webrtc') return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      if (now - lastWatchRetryAtRef.current < 7500) return;
+      if (!doctorCamRef.current || !selectedIdRef.current) return;
+      if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+      lastWatchRetryAtRef.current = now;
+      void startWebRtcWatch(selectedIdRef.current);
+    }, 3500);
+    return () => window.clearInterval(id);
+  }, [selectedId, doctorCameraActive, transport, startWebRtcWatch]);
 
   useEffect(() => {
     if (!isLoaded || !clientAllowed) return;
@@ -497,20 +668,29 @@ function DoctorConsole() {
     return true;
   };
 
-  const handleCameraOn = () => {
+  const handleCameraOn = async () => {
     setCamError(null);
+    setRestoreNote(null);
     setDoctorCameraActive(true);
-    if (selectedId) {
-      void adminApi.requestCameraSwitch(() => getTokenRef.current(), selectedId, liveCamera === 'front' ? 'front' : 'rear').catch(() => {});
-      startWebRtcWatch(selectedId);
-      sendCommand({ type: 'camera_on', camera: liveCamera === 'front' ? 'front' : 'rear' });
-    }
+    setTransport('connecting');
+    optimisticCamRef.current = { active: true, until: Date.now() + 4500 };
+    if (!selectedId) return;
+    const targetCam = liveCamera === 'front' ? 'front' : 'rear';
+    const watchId = `w_${crypto.randomUUID().replace(/-/g, '')}`;
+    watchIdRef.current = watchId;
+    pendingIceRef.current.set(watchId, []);
+    remoteDescSetRef.current.set(watchId, false);
+    const iceServers = await ensureFreshIceServers();
+    void adminApi.requestCameraSwitch(() => getTokenRef.current(), selectedId, targetCam).catch(() => {});
+    sendCommand({ type: 'camera_on', camera: targetCam, watch_id: watchId, ice_servers: iceServers });
   };
 
   const handleCameraOff = () => {
-    closePeer(true);
+    closePeer(false);
+    optimisticCamRef.current = { active: false, until: Date.now() + 4500 };
     setDoctorCameraActive(false);
-    setFallbackFrame(null);
+    setLiveCamera('none');
+    clearFallbackDisplay();
     setTransport('idle');
     sendCommand({ type: 'camera_off' });
   };
@@ -518,9 +698,12 @@ function DoctorConsole() {
   const handleSwitchCamera = (camera: 'front' | 'rear') => {
     setCamSwitching(true);
     setCamError(null);
+    setDoctorCameraActive(true);
+    optimisticCamRef.current = { active: true, until: Date.now() + 4500 };
     if (selectedId) void adminApi.requestCameraSwitch(() => getTokenRef.current(), selectedId, camera).catch(() => {});
-    sendCommand({ type: 'camera_switch', camera });
-    window.setTimeout(() => setCamSwitching(false), 4000);
+    const watchId = watchIdRef.current ?? `w_${crypto.randomUUID().replace(/-/g, '')}`;
+    sendCommand({ type: 'camera_switch', camera, watch_id: watchId, ice_servers: iceServersRef.current });
+    window.setTimeout(() => setCamSwitching(false), 2000);
   };
 
   const handleHeartbeatOn = () => {
@@ -539,12 +722,28 @@ function DoctorConsole() {
     if (!selectedId) return;
     closePeer(true);
     setTransport('idle');
+    optimisticCamRef.current = { active: false, until: Date.now() + 4500 };
     setDoctorCameraActive(false);
     setDoctorHeartbeatActive(false);
-    setFallbackFrame(null);
+    setLiveCamera('none');
+    clearFallbackDisplay();
     await adminApi.revokeMonitoring(() => getTokenRef.current(), selectedId);
     sendCommand({ type: 'revoke_monitoring' });
     await openPatient(selectedId);
+    await loadOverview(true);
+  };
+
+  const handleRestore = async () => {
+    if (!selectedId) return;
+    const res = await adminApi.restoreMonitoring(() => getTokenRef.current(), selectedId);
+    sendCommand({ type: 'restore_monitoring' });
+    if (res.last_revoked_by === 'patient') {
+      setRestoreNote('Database access restored, but this patient revoked monitoring on their tablet and must tap a test once on the app.');
+    } else {
+      setRestoreNote('Monitoring restored. Click Camera ON whenever ready.');
+    }
+    const d = await adminApi.getPatient(() => getTokenRef.current(), selectedId);
+    setDetail(d);
     await loadOverview(true);
   };
 
@@ -612,16 +811,18 @@ function DoctorConsole() {
   const selectedLive = selectedId ? presenceMap[selectedId] : undefined;
   const selectedDevice = detail?.devices[0] ?? null;
 
-  // Clicking a patient IMMEDIATELY opens Full-Screen Camera Monitor!
+  // Clicking a patient opens Full-Screen Camera Monitor cleanly without turning camera on behind doc's back
   if (selectedId && detail) {
     return (
       <FullScreenCameraMonitor
         detail={detail}
         videoRef={videoRef}
-        fallbackFrame={fallbackFrame}
+        hasFallbackFrame={hasFallbackFrame}
+        registerFallbackSink={registerFallbackSink}
         online={selectedLive?.online ?? selectedDevice?.online ?? false}
         reconnecting={wsReconnecting}
         monitoringRevoked={selectedDevice?.monitoring_revoked === true}
+        lastRevokedNotice={restoreNote}
         doctorCameraActive={doctorCameraActive}
         doctorHeartbeatActive={doctorHeartbeatActive}
         patientSelfTestActive={patientSelfTestActive}
@@ -629,29 +830,31 @@ function DoctorConsole() {
         hasFront={selectedLive?.has_front_camera ?? selectedDevice?.has_front_camera ?? true}
         hasRear={selectedLive?.has_rear_camera ?? selectedDevice?.has_rear_camera ?? true}
         concurrentSupported={selectedLive?.concurrent_cameras ?? selectedDevice?.concurrent_cameras ?? false}
+        turnEnabled={turnEnabled}
         transport={transport}
         streamStats={streamStats}
         cameraError={camError}
         resourceNote={resourceNote}
         liveWaveform={liveWaveform}
         switching={camSwitching}
-        onCameraOn={handleCameraOn}
+        onCameraOn={() => void handleCameraOn()}
         onCameraOff={handleCameraOff}
         onSwitchCamera={handleSwitchCamera}
         onHeartbeatOn={handleHeartbeatOn}
         onHeartbeatOff={handleHeartbeatOff}
-        onReconnect={() => selectedId && startWebRtcWatch(selectedId)}
-        onRevoke={() => void handleRevoke()}
+        onReconnect={() => selectedId && void startWebRtcWatch(selectedId)}
+        onRevoke={handleRevoke}
+        onRestore={handleRestore}
         onLogBp={async (input) => {
           const row = await adminApi.logBp(() => getTokenRef.current(), detail.patient.id, input);
           setDetail((prev) => prev ? { ...prev, bp: [row, ...prev.bp] } : prev);
         }}
         onDeletePatient={async () => {
-          if (!confirm(`Delete ${detail.patient.full_name} and all recorded telemetry?`)) return;
           closePeer(true);
           await adminApi.deletePatient(() => getTokenRef.current(), detail.patient.id);
           setSelectedId(null);
           setDetail(null);
+          clearFallbackDisplay();
           await loadOverview(false);
         }}
         onBack={() => {
@@ -659,7 +862,8 @@ function DoctorConsole() {
           setSelectedId(null);
           setDetail(null);
           setDoctorHeartbeatActive(false);
-          setFallbackFrame(null);
+          clearFallbackDisplay();
+          setRestoreNote(null);
           setTransport('idle');
         }}
       />
@@ -699,12 +903,22 @@ function DoctorConsole() {
 
             <button
               type="button"
+              onClick={() => setResetDialogOpen(true)}
+              title="Remove all registered patient accounts cleanly"
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-[10px] border border-[#FECACA] bg-[#FEF2F2] px-3 text-xs font-medium text-[#B91C1C] hover:bg-[#FEE2E2]"
+            >
+              <Trash2 className="size-3.5" strokeWidth={1.6} aria-hidden="true" />
+              <span className="hidden sm:inline">Reset patients</span>
+            </button>
+
+            <button
+              type="button"
               disabled={refreshing}
               onClick={() => void loadOverview(false)}
               aria-label="Refresh dashboard"
               className="inline-flex min-h-9 items-center gap-1.5 rounded-[10px] border border-[#E5E7EB] bg-white px-3 text-xs font-medium text-[#4B5563] hover:bg-[#F9FAFB] disabled:opacity-50"
             >
-              <RefreshCw className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`} strokeWidth={1.6} />
+              <RefreshCw className={`size-3.5 ${refreshing ? 'animate-spin' : ''}`} strokeWidth={1.6} aria-hidden="true" />
             </button>
 
             <UserButton />
@@ -792,10 +1006,32 @@ function DoctorConsole() {
                     </td>
                     <td className="px-4 py-3.5 font-mono-num text-xs text-[#6B7280]">{p.id.slice(0, 8)}</td>
                     <td className="px-4 py-3.5">
-                      <span className="inline-flex items-center gap-2 text-xs font-medium text-[#111827]">
-                        <span className={`size-2 rounded-full ${p.device_online ? 'bg-[#15803D]' : 'bg-[#9CA3AF]'}`} />
-                        {p.device_online ? 'Online' : 'Offline'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-2 text-xs font-medium text-[#111827]">
+                          <span className={`size-2 rounded-full ${p.device_online ? 'bg-[#15803D]' : 'bg-[#9CA3AF]'}`} />
+                          {p.device_online ? 'Online' : 'Offline'}
+                        </span>
+                        {p.device_online && (p.active_camera !== 'none' || p.monitoring_active) && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (wsRef.current?.readyState === WebSocket.OPEN) {
+                                wsRef.current.send(JSON.stringify({ type: 'camera_off', patient_id: p.id, request_id: crypto.randomUUID() }));
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-full border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-medium text-[#B91C1C] hover:bg-[#FEE2E2]"
+                          >
+                            <CameraOff className="size-3" strokeWidth={1.6} aria-hidden="true" />
+                            <span>Cam OFF</span>
+                          </button>
+                        )}
+                        {p.monitoring_revoked && (
+                          <span className="rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-medium text-[#B45309]">
+                            Revoked
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3.5 font-mono-num">
                       {p.last_reading ? <span className="font-medium text-[#DC2626]">{Math.round(Number(p.last_reading.bpm))} bpm</span> : <span className="text-[#9CA3AF]">—</span>}
@@ -818,6 +1054,27 @@ function DoctorConsole() {
       </main>
 
       <AuditModal open={auditOpen} logs={auditLogs} onClose={() => setAuditOpen(false)} />
+
+      <ConfirmDialog
+        open={resetDialogOpen}
+        title="Remove all registered patient accounts?"
+        description="This permanently deletes all existing patients, registered devices, sessions, and telemetry so patients can register freshly on the updated tablet app. Only the admin account (shlokvane04@gmail.com) is kept."
+        confirmLabel="Clear all patients"
+        requireTypedText="RESET"
+        busy={resetBusy}
+        onCancel={() => setResetDialogOpen(false)}
+        onConfirm={async () => {
+          setResetBusy(true);
+          try {
+            await adminApi.resetAllPatients(() => getTokenRef.current());
+            setPresenceMap({});
+            setResetDialogOpen(false);
+            await loadOverview(false);
+          } finally {
+            setResetBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }

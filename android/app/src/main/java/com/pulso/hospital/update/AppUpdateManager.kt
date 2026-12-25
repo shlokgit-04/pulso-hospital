@@ -42,6 +42,8 @@ object AppUpdateManager {
             val req = Request.Builder()
                 .url(LATEST_RELEASE_API)
                 .header("Accept", "application/vnd.github+json")
+                .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache")
                 .build()
             client.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) return@runCatching null

@@ -9,11 +9,14 @@ android {
     compileSdk = 35
 
     defaultConfig {
+        val propVersionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 3
+        val propVersionName = (project.findProperty("appVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "2.1.0"
+
         applicationId = "com.pulso.hospital"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = propVersionCode
+        versionName = propVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

@@ -61,10 +61,14 @@ import com.pulso.hospital.ui.theme.PulsoSurface
 fun HomeScreen(
     patient: PatientProfile,
     liveState: LiveMonitoringUiState,
+    cameraPermGranted: Boolean,
+    batteryOptimized: Boolean,
     availableUpdate: AppUpdateInfo?,
     updateProgress: Int?,
     onInstallUpdate: () -> Unit,
     onCheckUpdates: () -> Unit,
+    onRequestCameraReady: () -> Unit,
+    onRequestBatteryExempt: () -> Unit,
     onOpenHeartbeat: () -> Unit,
     onOpenBp: () -> Unit,
     onOpenMood: () -> Unit,
@@ -95,27 +99,43 @@ fun HomeScreen(
                     Text("${patient.fullName} · ${patient.age}y", fontSize = 12.sp, color = PulsoInkSecondary)
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(PulsoCanvas)
-                        .border(1.dp, PulsoBorder, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    StatusDot(color = if (liveState.wsConnected) PulsoGood else Color(0xFF9CA3AF))
-                    Text(
-                        if (liveState.wsConnected) "Connected" else "Connecting",
-                        fontSize = 12.sp,
-                        color = PulsoInkSecondary
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(PulsoCanvas)
+                            .border(1.dp, PulsoBorder, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StatusDot(color = if (liveState.cameraStreaming) PulsoRed else Color(0xFF9CA3AF))
+                        Text(
+                            if (liveState.cameraStreaming) "Cam ${liveState.activeCamera.uppercase()}" else "Cam OFF",
+                            fontSize = 11.sp,
+                            color = PulsoInkSecondary
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(PulsoCanvas)
+                            .border(1.dp, PulsoBorder, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StatusDot(color = if (liveState.wsConnected) PulsoGood else Color(0xFF9CA3AF))
+                        Text(
+                            if (liveState.wsConnected) "Connected" else "Connecting",
+                            fontSize = 12.sp,
+                            color = PulsoInkSecondary
+                        )
+                    }
+                    IconButton(onClick = { showAccount = true }) {
+                        Icon(Icons.Outlined.PersonOutline, contentDescription = "Account and privacy", tint = PulsoInkSecondary)
+                    }
                 }
-                IconButton(onClick = { showAccount = true }) {
-                    Icon(Icons.Outlined.PersonOutline, contentDescription = "Account and privacy", tint = PulsoInkSecondary)
-                }
-            }
         }
 
         Column(
@@ -153,6 +173,47 @@ fun HomeScreen(
                         }
                         TextButton(enabled = updateProgress == null, onClick = onInstallUpdate) {
                             Text(if (updateProgress != null) "$updateProgress%" else "Update", color = PulsoRed, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                if (!cameraPermGranted) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(PulsoRedSoft)
+                            .border(1.dp, PulsoRedBorder, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Enable camera access for doctor console", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = PulsoRedDark)
+                            Text("Camera hardware stays OFF (no green dot or RAM use) until your doctor turns it ON.", fontSize = 12.sp, color = PulsoInkSecondary)
+                        }
+                        TextButton(onClick = onRequestCameraReady) {
+                            Text("Allow", color = PulsoRed, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                } else if (batteryOptimized) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(PulsoSurface)
+                            .border(1.dp, PulsoBorder, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Keep live connection reliable in background", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = PulsoInk)
+                            Text("Set battery usage to Unrestricted so your connection never drops.", fontSize = 12.sp, color = PulsoInkSecondary)
+                        }
+                        TextButton(onClick = onRequestBatteryExempt) {
+                            Text("Allow", color = PulsoRed, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -202,7 +263,7 @@ fun HomeScreen(
 
                 Spacer(Modifier.height(22.dp))
                 Text(
-                    "Monitoring continues safely in the background with a persistent notification once started. You can revoke camera monitoring anytime from the notification or Account icon.",
+                    "Camera hardware remains completely OFF (green camera indicator off, zero camera RAM) unless a test runs or your doctor switches it ON. Flashlight torch turns OFF automatically when you leave the app.",
                     fontSize = 12.sp,
                     color = PulsoInkMuted,
                     lineHeight = 18.sp

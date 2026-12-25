@@ -29,7 +29,8 @@ class PulsoApiClient(private val apiBase: String = BuildConfig.API_BASE) {
         username: String,
         passwordOrPin: String,
         deviceKey: String,
-        caps: DeviceCapabilities
+        caps: DeviceCapabilities,
+        room: String? = null
     ): Result<AuthResult> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = JSONObject()
@@ -46,6 +47,7 @@ class PulsoApiClient(private val apiBase: String = BuildConfig.API_BASE) {
                 .put("has_rear_camera", caps.hasRearCamera)
                 .put("has_torch", caps.hasTorch)
                 .put("concurrent_cameras", caps.concurrentCameras)
+            if (!room.isNullOrBlank()) payload.put("room", room.trim())
             val body = post("/api/auth/register", payload, null)
             parseAuth(body)
         }

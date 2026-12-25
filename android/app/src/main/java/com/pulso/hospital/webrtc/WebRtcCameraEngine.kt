@@ -1,6 +1,8 @@
 package com.pulso.hospital.webrtc
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.camera.core.ImageProxy
 import org.json.JSONObject
@@ -50,6 +52,8 @@ class WebRtcCameraEngine(
     private var remoteDescSet = false
     private val pendingRemoteIce = ArrayList<IceCandidate>()
     private var lastFramePushMs = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var disconnectGraceRunnable: Runnable? = null
     @Volatile
     private var isConnected = false
     @Volatile
@@ -172,7 +176,7 @@ class WebRtcCameraEngine(
         }
     }
 
-    fun startOffer(watchId: String) {
+    fun startOffer(watchId: String, extraIceServers: List<PeerConnection.IceServer> = emptyList()) {
         if (offerInFlight && watchId == currentWatchId) return
         closePeer()
         currentWatchId = watchId
@@ -180,16 +184,17 @@ class WebRtcCameraEngine(
         remoteDescSet = false
         pendingRemoteIce.clear()
 
-        val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
-        )
+        val iceServers = ArrayList<PeerConnection.IceServer>()
+        iceServers.addAll(extraIceServers)
+        iceServers.add(PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer())
+        iceServers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+        iceServers.add(PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer())
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-            iceCandidatePoolSize = 2
+            iceCandidatePoolSize = 4
         }
 
         val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
@@ -210,9 +215,30 @@ class WebRtcCameraEngine(
             }
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
-                val connected = newState == PeerConnection.PeerConnectionState.CONNECTED
-                isConnected = connected
-                onPeerConnectedChange(connected)
+                disconnectGraceRunnable?.let { mainHandler.removeCallbacks(it) }
+                disconnectGraceRunnable = null
+                when (newState) {
+                    PeerConnection.PeerConnectionState.CONNECTED -> {
+                        isConnected = true
+                        onPeerConnectedChange(true)
+                    }
+                    PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                        // Allow 4s ICE recovery before dropping to fallback on transient mobile handoffs
+                        val r = Runnable {
+                            disconnectGraceRunnable = null
+                            isConnected = false
+                            onPeerConnectedChange(false)
+                        }
+                        disconnectGraceRunnable = r
+                        mainHandler.postDelayed(r, 4_000L)
+                    }
+                    PeerConnection.PeerConnectionState.FAILED,
+                    PeerConnection.PeerConnectionState.CLOSED -> {
+                        isConnected = false
+                        onPeerConnectedChange(false)
+                    }
+                    else -> {}
+                }
             }
 
             override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
@@ -264,8 +290,8 @@ class WebRtcCameraEngine(
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             if (params.encodings.isNotEmpty()) {
                 val enc = params.encodings[0]
-                enc.minBitrateBps = 150_000
-                enc.maxBitrateBps = 650_000
+                enc.minBitrateBps = 250_000
+                enc.maxBitrateBps = 1_200_000
                 enc.maxFramerate = 24
                 enc.scaleResolutionDownBy = 1.0
                 enc.adaptiveAudioPacketTime = false
@@ -306,6 +332,8 @@ class WebRtcCameraEngine(
     }
 
     fun closePeer() {
+        disconnectGraceRunnable?.let { mainHandler.removeCallbacks(it) }
+        disconnectGraceRunnable = null
         offerInFlight = false
         remoteDescSet = false
         isConnected = false

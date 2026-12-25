@@ -74,6 +74,30 @@ dev.send(JSON.stringify({ type: 'webrtc_offer', watch_id: 'w1', sdp: { type: 'of
 await sleep(250);
 check('webrtc_offer routed to doctor', docMsgs.some((m) => m.type === 'webrtc_offer' && m.watch_id === 'w1'));
 
-doc.close(); dev.close(); srv.kill();
+// 9 Reconnect overlapping socket must not flash spurious offline
+const dev2 = new WebSocket(`ws://127.0.0.1:8098/ws/device?token=${reg.token}`);
+await new Promise((res) => dev2.on('open', res));
+const beforeOffline = docMsgs.filter((m) => m.type === 'device_status' && m.online === false).length;
+dev.close();
+await sleep(250);
+const afterOffline = docMsgs.filter((m) => m.type === 'device_status' && m.online === false).length;
+check('overlapping socket close suppresses false offline', afterOffline === beforeOffline);
+
+// 10 Restore endpoint auth + admin restore check
+r = await fetch(`${BASE}/api/patients/${reg.patient.id}/restore`, { method: 'POST' });
+check('restore unauth 401', r.status === 401);
+r = await fetch(`${BASE}/api/patients/${reg.patient.id}/restore`, {
+  method: 'POST',
+  headers: { authorization: `Bearer ${reg.token}` },
+});
+check('patient denied restore 401', r.status === 401);
+r = await fetch(`${BASE}/api/patients/${reg.patient.id}/restore`, {
+  method: 'POST',
+  headers: { authorization: 'Bearer dev-admin' },
+});
+const restBody = await r.json();
+check('admin restore 200', r.status === 200 && restBody.restored === true);
+
+doc.close(); dev2.close(); srv.kill();
 console.log(`\nRESULT pass=${pass} fail=${fail}`);
 process.exit(fail ? 1 : 0);

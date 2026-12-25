@@ -166,15 +166,15 @@ export function LiveCameraPanel({
             ? 'Simultaneous front/rear camera supported by hardware'
             : 'Single-lens switching mode (hardware does not support concurrent cameras)'}
         </span>
-        <button
-          type="button"
-          disabled={monitoringRevoked}
-          onClick={onRevokeMonitoring}
-          className="inline-flex items-center gap-1 rounded-[8px] px-2 py-1 font-medium text-[#B91C1C] transition-colors hover:bg-[#FEF2F2] disabled:opacity-40"
-        >
-          <ShieldOff className="size-3.5" strokeWidth={1.6} aria-hidden="true" />
-          <span>Revoke stream</span>
-        </button>
+          <button
+            type="button"
+            disabled={monitoringRevoked}
+            onClick={onRevokeMonitoring}
+            className="inline-flex items-center gap-1 rounded-[8px] px-2 py-1 font-medium text-[#B91C1C] transition-colors hover:bg-[#FEF2F2] disabled:opacity-40"
+          >
+            <ShieldOff className="size-3.5" strokeWidth={1.6} aria-hidden="true" />
+            <span>Revoke stream</span>
+          </button>
       </div>
     </section>
   );
