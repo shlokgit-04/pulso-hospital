@@ -548,6 +548,7 @@ Deno.serve(async (req: Request) => {
         if (typeof b.monitoring_mode === "string" && ALLOWED_MODES.has(b.monitoring_mode)) patch.monitoring_mode = b.monitoring_mode;
         if (typeof b.monitoring_active === "boolean") patch.monitoring_active = b.monitoring_active;
         if (b.resume === true) patch.monitoring_revoked = false;
+        if (typeof b.app_version === "string" && b.app_version.trim()) patch.app_version = b.app_version.trim().slice(0, 40);
         if (typeof b.has_front_camera === "boolean") patch.has_front_camera = b.has_front_camera;
         if (typeof b.has_rear_camera === "boolean") patch.has_rear_camera = b.has_rear_camera;
         if (typeof b.has_torch === "boolean") patch.has_torch = b.has_torch;

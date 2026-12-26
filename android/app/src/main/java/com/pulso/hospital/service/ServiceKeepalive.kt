@@ -26,7 +26,6 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import com.pulso.hospital.MainActivity
 import com.pulso.hospital.data.MonitoringMode
 import com.pulso.hospital.data.PulsoApiClient
 import com.pulso.hospital.data.SessionStore
@@ -36,7 +35,6 @@ import java.util.concurrent.TimeUnit
 object ServiceKeepaliveScheduler {
     private const val WATCHDOG_UNIQUE_NAME = "pulso_connection_watchdog"
     private const val IMMEDIATE_UNIQUE_NAME = "pulso_immediate_keepalive"
-    const val PAUSED_NOTIFICATION_ID = 4104
     const val WORKER_NOTIFICATION_ID = 4105
 
     fun scheduleImmediateRestart(context: Context, delayMs: Long = 1200L) {
@@ -107,13 +105,13 @@ object ServiceKeepaliveScheduler {
         val m = Build.MANUFACTURER.lowercase()
         return when {
             m.contains("vivo") || m.contains("iqoo") ->
-                "On Vivo: pull down Pulso in Recents to Lock it, and allow High Background Power Usage so closing apps never stops Pulso."
+                "Allow Auto-start & Unrestricted Battery, and Lock Pulso in Recents."
             m.contains("oppo") || m.contains("realme") || m.contains("oneplus") ->
-                "On OPPO/ColorOS: Lock Pulso in Recents and allow Auto-launch + Unrestricted Battery so closing tabs never stops Pulso."
+                "Allow Auto-launch & Don't restrict background usage, and Lock Pulso in Recents."
             m.contains("xiaomi") || m.contains("redmi") || m.contains("poco") ->
-                "Allow Autostart, No Battery Restrictions, and Lock Pulso in Recents."
+                "Allow Autostart & No battery restrictions, and Lock Pulso in Recents."
             else ->
-                "Set Battery usage to Unrestricted and avoid force-stopping Pulso when switching to the hospital app."
+                "Set Battery usage to Unrestricted so connection stays active."
         }
     }
 
@@ -161,52 +159,13 @@ object ServiceKeepaliveScheduler {
         runCatching { context.startActivity(detailsIntent) }
     }
 
-    fun postPausedReconnectNotification(context: Context) {
-        postAttentionNotification(
-            context = context,
-            title = "Pulso monitoring paused after closing app",
-            body = "Tap to reconnect tablet monitoring, or Lock Pulso in Recents before switching apps."
-        )
-    }
-
-    fun postCameraAttentionNotification(context: Context) {
-        postAttentionNotification(
-            context = context,
-            title = "Doctor requested tablet camera",
-            body = "Pulso was closed earlier — tap once to open Pulso and allow camera streaming."
-        )
-    }
-
+    /** Clears any legacy alert notifications silently; no alert banners are posted on the tablet. */
     fun cancelAttentionNotifications(context: Context) {
         runCatching {
-            context.getSystemService(NotificationManager::class.java)?.cancel(PAUSED_NOTIFICATION_ID)
-        }
-    }
-
-    private fun postAttentionNotification(context: Context, title: String, body: String) {
-        runCatching {
-            val mgr = context.getSystemService(NotificationManager::class.java) ?: return
-            mgr.createNotificationChannel(
-                NotificationChannel("pulso_recovery", "Monitoring alerts", NotificationManager.IMPORTANCE_HIGH)
-            )
-            val openIntent = PendingIntent.getActivity(
-                context,
-                PAUSED_NOTIFICATION_ID,
-                Intent(context, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                },
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val notif = NotificationCompat.Builder(context, "pulso_recovery")
-                .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setAutoCancel(true)
-                .setContentIntent(openIntent)
-                .build()
-            mgr.notify(PAUSED_NOTIFICATION_ID, notif)
+            val mgr = context.getSystemService(NotificationManager::class.java) ?: return@runCatching
+            mgr.cancel(4103)
+            mgr.cancel(4104)
+            mgr.cancel(4106)
         }
     }
 }
@@ -218,10 +177,7 @@ class ServiceKeepaliveReceiver : BroadcastReceiver() {
         if (!hasSession || store.isRevoked() || store.isPatientRevoked()) return
 
         if (!MonitoringForegroundService.isRunning) {
-            val started = MonitoringForegroundService.startKeepaliveFromBackground(context)
-            if (!started) {
-                ServiceKeepaliveScheduler.postPausedReconnectNotification(context)
-            }
+            MonitoringForegroundService.startKeepaliveFromBackground(context)
         }
         ServiceKeepaliveScheduler.enqueueExpeditedCheck(context)
     }
@@ -235,13 +191,17 @@ class PulsoKeepaliveWorker(
     override suspend fun getForegroundInfo(): ForegroundInfo {
         val mgr = applicationContext.getSystemService(NotificationManager::class.java)
         mgr.createNotificationChannel(
-            NotificationChannel("pulso_recovery", "Monitoring alerts", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel("pulso_connection_v2", "Pulso connection", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+            }
         )
-        val notif = NotificationCompat.Builder(applicationContext, "pulso_recovery")
+        val notif = NotificationCompat.Builder(applicationContext, "pulso_connection_v2")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Pulso connection sync")
-            .setContentText("Checking hospital connection and app updates")
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentTitle("Pulso Hospital connected")
+            .setContentText("Monitoring standby")
+            .setSilent(true)
             .build()
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ForegroundInfo(
@@ -263,7 +223,6 @@ class PulsoKeepaliveWorker(
             if (!MonitoringForegroundService.isRunning) {
                 val restarted = MonitoringForegroundService.startKeepaliveFromBackground(ctx)
                 if (!restarted) {
-                    ServiceKeepaliveScheduler.postPausedReconnectNotification(ctx)
                     val caps = MonitoringForegroundService.detectCapabilities(ctx)
                     PulsoApiClient().heartbeat(
                         token = tok,
@@ -271,13 +230,13 @@ class PulsoKeepaliveWorker(
                         mode = MonitoringMode.IDLE,
                         monitoringActive = false,
                         caps = caps,
-                        lastError = "Paused after closing app in Recents — tap Pulso notification to reconnect live WebSocket"
+                        lastError = "Background service stopped by tablet OS — open Pulso or enable Auto-start in Settings"
                     )
                 }
             }
         }
 
-        // Silently pre-download & SHA-256 verify newer GitHub release APKs in background
+        // Silently pre-download & verify newer releases for instant in-app prompt
         AppUpdateManager.checkAndPrefetchUpdate(ctx)
         return Result.success()
     }

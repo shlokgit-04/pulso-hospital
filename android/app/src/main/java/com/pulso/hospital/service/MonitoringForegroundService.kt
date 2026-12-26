@@ -1,13 +1,16 @@
 package com.pulso.hospital.service
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -91,11 +94,13 @@ import java.util.concurrent.Executors
  */
 class MonitoringForegroundService : LifecycleService() {
     companion object {
-        const val CHANNEL_ID = "pulso_monitoring_channel"
+        const val CHANNEL_ID = "pulso_connection_v2"
+        const val LEGACY_CHANNEL_ID = "pulso_monitoring_channel"
         const val NOTIFICATION_ID = 4102
         const val ACTION_START_IDLE = "com.pulso.hospital.action.START_IDLE"
         const val ACTION_START_MODE = "com.pulso.hospital.action.START_MODE"
         const val ACTION_KEEPALIVE_RESTART = "com.pulso.hospital.action.KEEPALIVE_RESTART"
+        const val ACTION_DOZE_HEARTBEAT_TICK = "com.pulso.hospital.action.DOZE_HEARTBEAT_TICK"
         const val ACTION_STOP_SELF_TEST = "com.pulso.hospital.action.STOP_SELF_TEST"
         const val ACTION_STOP_MOOD = "com.pulso.hospital.action.STOP_MOOD"
         const val ACTION_SWITCH_CAMERA = "com.pulso.hospital.action.SWITCH_CAMERA"
@@ -104,6 +109,7 @@ class MonitoringForegroundService : LifecycleService() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_CAMERA = "camera"
         private const val TORCH_THERMAL_LIMIT_SEC = 25
+        private const val DOZE_HEARTBEAT_INTERVAL_MS = 180_000L
 
         @Volatile
         var isRunning: Boolean = false
@@ -215,6 +221,7 @@ class MonitoringForegroundService : LifecycleService() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var connectivityMgr: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var dozeTickReceiver: BroadcastReceiver? = null
     private var heartbeatJob: Job? = null
     private var torchTimerJob: Job? = null
     private var cameraWatchdogJob: Job? = null
@@ -255,6 +262,8 @@ class MonitoringForegroundService : LifecycleService() {
         acquireWakeLock()
         acquireWifiLock()
         registerNetworkCallback()
+        registerDozeTickReceiver()
+        scheduleNextDozeTick()
         ServiceKeepaliveScheduler.cancelAttentionNotifications(this)
         ServiceKeepaliveScheduler.ensurePeriodicWatchdog(this)
 
@@ -340,6 +349,7 @@ class MonitoringForegroundService : LifecycleService() {
                 reconcileCameraAndSessions()
             }
             ACTION_START_IDLE -> {
+                _state.update { it.copy(cameraError = null) }
                 store.getToken()?.let { tok ->
                     if (realtime?.isConnected() != true) realtime?.connect(tok)
                 }
@@ -562,9 +572,8 @@ class MonitoringForegroundService : LifecycleService() {
             }.onFailure { err ->
                 cameraWatchdogJob?.cancel()
                 val msg = if (!foregroundEligibleForCamera || err is SecurityException) {
-                    ServiceKeepaliveScheduler.postCameraAttentionNotification(this)
                     doctorCameraActive = false
-                    "Pulso was closed in Recents — tap Pulso notification on the tablet once to resume camera."
+                    "Pulso was closed on tablet — open Pulso once on the tablet to grant camera access."
                 } else {
                     "Camera error: ${err.message ?: "unavailable"}"
                 }
@@ -581,10 +590,9 @@ class MonitoringForegroundService : LifecycleService() {
             if (isActive && boundLens != "none" && !firstFrameReceivedForBind) {
                 doctorCameraActive = false
                 unbindCamera()
-                ServiceKeepaliveScheduler.postCameraAttentionNotification(this@MonitoringForegroundService)
                 reportCameraError(
                     doctorCameraLens,
-                    "Android blocked background camera after Pulso was closed in Recents — tap Pulso notification once to resume."
+                    "Android blocked background camera after Pulso was closed — open Pulso once on the tablet to resume."
                 )
             }
         }
@@ -1118,6 +1126,7 @@ class MonitoringForegroundService : LifecycleService() {
             )
         }
         if (byPatient) {
+            cancelDozeTick()
             ServiceKeepaliveScheduler.cancelWatchdogs(applicationContext)
             realtime?.send(JSONObject().put("type", "revoked"))
             if (notifyServer) {
@@ -1135,38 +1144,46 @@ class MonitoringForegroundService : LifecycleService() {
         heartbeatJob?.cancel()
         heartbeatJob = lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
-                if (wakeLock?.isHeld != true) acquireWakeLock()
-                val tok = store.getToken()
-                if (!tok.isNullOrBlank()) {
-                    if (realtime?.isConnected() != true) realtime?.connect(tok)
-                    api.heartbeat(
-                        tok,
-                        boundLens,
-                        _state.value.mode,
-                        _state.value.cameraStreaming,
-                        capabilities,
-                        lastError = _state.value.cameraError
-                    )
-                }
-                sendWsState("heartbeat")
-
-                val nowMs = SystemClock.elapsedRealtime()
-                if (nowMs - lastUpdatePrefetchMs >= 10 * 60_000L) {
-                    lastUpdatePrefetchMs = nowMs
-                    AppUpdateManager.checkAndPrefetchUpdate(applicationContext)?.let { (upd, _) ->
-                        _state.update { it.copy(readyUpdateVersion = upd.versionName) }
-                    }
-                }
+                runKeepalivePulse()
                 delay(15_000L)
+            }
+        }
+    }
+
+    private suspend fun runKeepalivePulse() {
+        if (wakeLock?.isHeld != true) acquireWakeLock()
+        val tok = store.getToken()
+        if (!tok.isNullOrBlank()) {
+            realtime?.ensureAliveAndPing()
+            api.heartbeat(
+                tok,
+                boundLens,
+                _state.value.mode,
+                _state.value.cameraStreaming,
+                capabilities,
+                lastError = _state.value.cameraError
+            )
+        }
+        sendWsState("heartbeat")
+
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastUpdatePrefetchMs >= 10 * 60_000L) {
+            lastUpdatePrefetchMs = nowMs
+            AppUpdateManager.checkAndPrefetchUpdate(applicationContext)?.let { (upd, _) ->
+                _state.update { it.copy(readyUpdateVersion = upd.versionName) }
             }
         }
     }
 
     private fun createNotificationChannel() {
         val mgr = getSystemService(NotificationManager::class.java)
+        runCatching { mgr.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
         mgr.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Pulso active monitoring", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Persistent indicator while camera or vital-sign monitoring is active"
+            NotificationChannel(CHANNEL_ID, "Pulso connection", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Silent connection indicator for hospital monitoring"
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
             }
         )
     }
@@ -1187,6 +1204,7 @@ class MonitoringForegroundService : LifecycleService() {
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openIntent)
@@ -1214,8 +1232,50 @@ class MonitoringForegroundService : LifecycleService() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        }.onFailure {
-            ServiceKeepaliveScheduler.postPausedReconnectNotification(this)
+        }
+    }
+
+    private fun registerDozeTickReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (store.isRevoked() || store.isPatientRevoked() || store.getToken().isNullOrBlank()) return
+                scheduleNextDozeTick()
+                lifecycleScope.launch(Dispatchers.IO) { runKeepalivePulse() }
+            }
+        }
+        dozeTickReceiver = receiver
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(ACTION_DOZE_HEARTBEAT_TICK),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    private fun dozeTickPendingIntent(): PendingIntent =
+        PendingIntent.getBroadcast(
+            this,
+            4109,
+            Intent(ACTION_DOZE_HEARTBEAT_TICK).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    private fun scheduleNextDozeTick() {
+        if (store.isRevoked() || store.isPatientRevoked() || store.getToken().isNullOrBlank()) return
+        runCatching {
+            val am = getSystemService(ALARM_SERVICE) as? AlarmManager ?: return@runCatching
+            am.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + DOZE_HEARTBEAT_INTERVAL_MS,
+                dozeTickPendingIntent()
+            )
+        }
+    }
+
+    private fun cancelDozeTick() {
+        runCatching {
+            val am = getSystemService(ALARM_SERVICE) as? AlarmManager ?: return@runCatching
+            am.cancel(dozeTickPendingIntent())
         }
     }
 
@@ -1279,6 +1339,8 @@ class MonitoringForegroundService : LifecycleService() {
         heartbeatJob?.cancel()
         cameraWatchdogJob?.cancel()
         torchTimerJob?.cancel()
+        cancelDozeTick()
+        runCatching { dozeTickReceiver?.let { unregisterReceiver(it) } }
         runCatching { networkCallback?.let { connectivityMgr?.unregisterNetworkCallback(it) } }
         unbindCamera()
         webrtc?.release()

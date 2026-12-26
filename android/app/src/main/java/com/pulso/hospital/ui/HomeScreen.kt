@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.Mood
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -57,6 +58,12 @@ import com.pulso.hospital.ui.theme.PulsoRedDark
 import com.pulso.hospital.ui.theme.PulsoRedSoft
 import com.pulso.hospital.ui.theme.PulsoSurface
 
+private enum class AccountTab(val label: String) {
+    PROFILE("Profile"),
+    SETTINGS("Settings"),
+    ABOUT("About")
+}
+
 @Composable
 fun HomeScreen(
     patient: PatientProfile,
@@ -79,6 +86,8 @@ fun HomeScreen(
     onSignOut: () -> Unit
 ) {
     var showAccount by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableStateOf(AccountTab.PROFILE) }
+    var checkedUpdatesOnce by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -99,46 +108,53 @@ fun HomeScreen(
                 PulsoLogoMark(38.dp)
                 Column {
                     Text("Pulso", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = PulsoInk)
-                    Text("${patient.fullName} · ${patient.age}y", fontSize = 12.sp, color = PulsoInkSecondary)
+                    val meta = buildString {
+                        append(patient.fullName)
+                        if (!patient.room.isNullOrBlank()) append(" · ${patient.room}")
+                    }
+                    Text(meta, fontSize = 12.sp, color = PulsoInkSecondary)
                 }
             }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (liveState.cameraStreaming) {
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(PulsoCanvas)
-                            .border(1.dp, PulsoBorder, RoundedCornerShape(999.dp))
+                            .background(PulsoRedSoft)
+                            .border(1.dp, PulsoRedBorder, RoundedCornerShape(999.dp))
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        StatusDot(color = if (liveState.cameraStreaming) PulsoRed else Color(0xFF9CA3AF))
+                        StatusDot(color = PulsoRed)
                         Text(
-                            if (liveState.cameraStreaming) "Cam ${liveState.activeCamera.uppercase()}" else "Cam OFF",
+                            "Cam ${liveState.activeCamera.uppercase()}",
                             fontSize = 11.sp,
-                            color = PulsoInkSecondary
+                            fontWeight = FontWeight.Medium,
+                            color = PulsoRedDark
                         )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(PulsoCanvas)
-                            .border(1.dp, PulsoBorder, RoundedCornerShape(999.dp))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        StatusDot(color = if (liveState.wsConnected) PulsoGood else Color(0xFF9CA3AF))
-                        Text(
-                            if (liveState.wsConnected) "Connected" else "Connecting",
-                            fontSize = 12.sp,
-                            color = PulsoInkSecondary
-                        )
-                    }
-                    IconButton(onClick = { showAccount = true }) {
-                        Icon(Icons.Outlined.PersonOutline, contentDescription = "Account and privacy", tint = PulsoInkSecondary)
                     }
                 }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(PulsoCanvas)
+                        .border(1.dp, PulsoBorder, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StatusDot(color = if (liveState.wsConnected) PulsoGood else Color(0xFF9CA3AF))
+                    Text(
+                        if (liveState.wsConnected) "Connected" else "Connecting",
+                        fontSize = 12.sp,
+                        color = PulsoInkSecondary
+                    )
+                }
+                IconButton(onClick = { activeTab = AccountTab.PROFILE; showAccount = true }) {
+                    Icon(Icons.Outlined.PersonOutline, contentDescription = "Profile, settings, and about", tint = PulsoInkSecondary)
+                }
+            }
         }
 
         Column(
@@ -169,9 +185,7 @@ fun HomeScreen(
                                 color = PulsoRedDark
                             )
                             Text(
-                                if (updateProgress != null) "Downloading update ($updateProgress%)..."
-                                else if (liveState.readyUpdateVersion == availableUpdate.versionName) "Downloaded and verified — tap Update for 1-tap install."
-                                else "Your account and settings stay intact during update.",
+                                if (updateProgress != null) "Downloading ($updateProgress%)..." else "Tap Update to install seamlessly.",
                                 fontSize = 12.sp,
                                 color = PulsoInkSecondary
                             )
@@ -185,7 +199,7 @@ fun HomeScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 12.dp)
+                            .padding(bottom = 16.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(PulsoRedSoft)
                             .border(1.dp, PulsoRedBorder, RoundedCornerShape(14.dp))
@@ -194,55 +208,18 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Enable camera access for doctor console", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = PulsoRedDark)
-                            Text("Camera hardware stays OFF (no green dot or RAM use) until your doctor turns it ON.", fontSize = 12.sp, color = PulsoInkSecondary)
+                            Text("Camera permission needed", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = PulsoRedDark)
+                            Text("Required to measure vitals and stream when requested by your doctor.", fontSize = 12.sp, color = PulsoInkSecondary)
                         }
                         TextButton(onClick = onRequestCameraReady) {
                             Text("Allow", color = PulsoRed, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 12.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (batteryOptimized || backgroundRestricted) PulsoRedSoft else PulsoSurface)
-                            .border(1.dp, if (batteryOptimized || backgroundRestricted) PulsoRedBorder else PulsoBorder, RoundedCornerShape(14.dp))
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    if (batteryOptimized || backgroundRestricted) "Keep Pulso online while using Hospital App"
-                                    else "Background keepalive tips for this tablet",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (batteryOptimized || backgroundRestricted) PulsoRedDark else PulsoInk
-                                )
-                                Text(oemKeepAliveHint, fontSize = 12.sp, color = PulsoInkSecondary)
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (batteryOptimized) {
-                                    TextButton(onClick = onRequestBatteryExempt) {
-                                        Text("Battery", color = PulsoRed, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                                TextButton(onClick = onOpenOemKeepAlive) {
-                                    Text("Settings", color = PulsoRed, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                        }
-                    }
                 }
+
                 Text("Select a measurement", fontSize = 24.sp, fontWeight = FontWeight.Medium, color = PulsoInk)
                 Text(
-                    "Each test starts automatically with your tablet camera.",
+                    "Choose a check below to measure vitals right away.",
                     fontSize = 14.sp,
                     color = PulsoInkSecondary,
                     modifier = Modifier.padding(top = 4.dp, bottom = 24.dp)
@@ -283,14 +260,6 @@ fun HomeScreen(
                         onClick = onOpenMood
                     )
                 }
-
-                Spacer(Modifier.height(22.dp))
-                Text(
-                    "Camera hardware remains completely OFF (green camera indicator off, zero camera RAM) unless a test runs or your doctor switches it ON. Flashlight torch turns OFF automatically when you leave the app. Use Home or Recents Lock (avoid force-swiping Pulso) while opening the official hospital app so monitoring stays online.",
-                    fontSize = 12.sp,
-                    color = PulsoInkMuted,
-                    lineHeight = 18.sp
-                )
             }
         }
     }
@@ -298,35 +267,140 @@ fun HomeScreen(
     if (showAccount) {
         AlertDialog(
             onDismissRequest = { showAccount = false },
-            title = { Text("Account & privacy") },
+            title = {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(PulsoCanvas)
+                        .border(1.dp, PulsoBorder, RoundedCornerShape(10.dp))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    AccountTab.entries.forEach { tab ->
+                        val selected = activeTab == tab
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) PulsoSurface else Color.Transparent)
+                                .clickable { activeTab = tab }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = tab.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) PulsoRedDark else PulsoInkSecondary
+                            )
+                        }
+                    }
+                }
+            },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("${patient.fullName} (@${patient.username})", fontWeight = FontWeight.Medium, color = PulsoInk)
-                    Text("Age: ${patient.age} · Gender: ${patient.gender.replace("_", " ")}", fontSize = 13.sp, color = PulsoInkSecondary)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "App v${BuildConfig.VERSION_NAME} · Rear ${if (liveState.capabilities.hasRearCamera) "yes" else "no"} · Front ${if (liveState.capabilities.hasFrontCamera) "yes" else "no"} · Flash ${if (liveState.capabilities.hasTorch) "yes" else "no"} · Concurrent ${if (liveState.capabilities.concurrentCameras) "yes" else "no"}",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = PulsoInkMuted
-                    )
-                    TextButton(onClick = { showAccount = false; onCheckUpdates() }) {
-                        Text("Check for updates", color = PulsoRed)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    when (activeTab) {
+                        AccountTab.PROFILE -> {
+                            Text(patient.fullName, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = PulsoInk)
+                            InfoRow("Username", "@${patient.username}")
+                            InfoRow("Age", "${patient.age} years")
+                            InfoRow("Gender", patient.gender.replace("_", " ").replaceFirstChar { it.uppercase() })
+                            if (!patient.room.isNullOrBlank()) InfoRow("Ward / Room", patient.room)
+                            HorizontalDivider(color = PulsoBorder)
+                            Text(
+                                "Account credentials stay signed in automatically across in-app updates.",
+                                fontSize = 12.sp,
+                                color = PulsoInkMuted
+                            )
+                        }
+                        AccountTab.SETTINGS -> {
+                            InfoRow("Camera access", if (cameraPermGranted) "Granted" else "Not granted")
+                            InfoRow("Background battery", if (!batteryOptimized && !backgroundRestricted) "Unrestricted" else "Restricted")
+                            Text(oemKeepAliveHint, fontSize = 12.sp, color = PulsoInkSecondary, lineHeight = 17.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (batteryOptimized) {
+                                    TextButton(onClick = onRequestBatteryExempt) {
+                                        Text("Allow Battery", color = PulsoRed, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                TextButton(onClick = onOpenOemKeepAlive) {
+                                    Text("Background settings", color = PulsoRed, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            HorizontalDivider(color = PulsoBorder)
+                            TextButton(onClick = { showAccount = false; onRevokeMonitoring() }) {
+                                Text("Revoke monitoring", color = PulsoRedDark)
+                            }
+                        }
+                        AccountTab.ABOUT -> {
+                            Text("Pulso Hospital Edition", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = PulsoInk)
+                            InfoRow("Version", "v${BuildConfig.VERSION_NAME}")
+                            InfoRow("Connection", if (liveState.wsConnected) "Connected" else "Reconnecting")
+                            InfoRow(
+                                "Cameras",
+                                "Rear: ${if (liveState.capabilities.hasRearCamera) "Yes" else "No"} · Front: ${if (liveState.capabilities.hasFrontCamera) "Yes" else "No"}"
+                            )
+                            InfoRow(
+                                "Hardware",
+                                "Flash: ${if (liveState.capabilities.hasTorch) "Yes" else "No"} · Concurrent: ${if (liveState.capabilities.concurrentCameras) "Yes" else "No"}"
+                            )
+                            HorizontalDivider(color = PulsoBorder)
+                            Text(
+                                "Camera hardware stays OFF (no indicator light, zero camera RAM) unless a test runs or your doctor switches it ON. Torch turns OFF automatically when leaving Pulso. Optical vitals supplement standard hospital equipment.",
+                                fontSize = 12.sp,
+                                color = PulsoInkMuted,
+                                lineHeight = 17.sp
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(onClick = { checkedUpdatesOnce = true; onCheckUpdates() }) {
+                                    Text(
+                                        if (checkedUpdatesOnce && availableUpdate == null) "Up to date (v${BuildConfig.VERSION_NAME})"
+                                        else "Check for updates",
+                                        color = PulsoRed
+                                    )
+                                }
+                                if (availableUpdate != null) {
+                                    TextButton(enabled = updateProgress == null, onClick = { showAccount = false; onInstallUpdate() }) {
+                                        Text(
+                                            if (updateProgress != null) "$updateProgress%" else "Install v${availableUpdate.versionName}",
+                                            color = PulsoRedDark,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showAccount = false; onRevokeMonitoring() }) {
-                    Text("Revoke monitoring", color = PulsoRedDark)
-                }
+                TextButton(onClick = { showAccount = false }) { Text("Done", color = PulsoInk) }
             },
             dismissButton = {
-                Row {
-                    TextButton(onClick = { showAccount = false; onSignOut() }) { Text("Sign out") }
-                    TextButton(onClick = { showAccount = false }) { Text("Close") }
+                if (activeTab == AccountTab.PROFILE) {
+                    TextButton(onClick = { showAccount = false; onSignOut() }) {
+                        Text("Sign out", color = PulsoRedDark)
+                    }
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 13.sp, color = PulsoInkSecondary)
+        Text(value, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = PulsoInk)
     }
 }
 

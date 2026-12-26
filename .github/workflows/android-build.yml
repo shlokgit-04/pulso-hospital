@@ -85,7 +85,8 @@ jobs:
         run: |
           mkdir -p ../release-assets
           cp app/build/outputs/apk/release/app-release.apk "../release-assets/pulso-hospital-v${{ steps.ver.outputs.version }}.apk"
-          ls -lh "../release-assets/pulso-hospital-v${{ steps.ver.outputs.version }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "../release-assets/pulso-hospital-latest.apk"
+          ls -lh ../release-assets/
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
@@ -119,5 +120,7 @@ jobs:
             - Backend API: `https://qjmtuhnhrrdzshzkaowi.supabase.co/functions/v1/pulso-hospital-api`
             - Realtime Relay: `wss://pulso-hospital-relay.vaneshlok04.workers.dev`
             - Doctor Admin Website: `https://pulso-hospital-admin.netlify.app`
-          files: release-assets/pulso-hospital-v${{ steps.ver.outputs.version }}.apk
+          files: |
+            release-assets/pulso-hospital-v${{ steps.ver.outputs.version }}.apk
+            release-assets/pulso-hospital-latest.apk
           make_latest: 'true'

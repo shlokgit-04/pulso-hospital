@@ -1,7 +1,5 @@
 package com.pulso.hospital.update
 
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -9,10 +7,8 @@ import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import com.pulso.hospital.BuildConfig
-import com.pulso.hospital.MainActivity
 import com.pulso.hospital.data.AppUpdateInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -107,7 +103,6 @@ object AppUpdateManager {
         val cached = getCachedVerifiedApk(context, upd)
         if (cached != null) return upd to cached
         val downloaded = downloadAndVerify(context, upd) {}.getOrNull() ?: return null
-        postUpdateReadyNotification(context, upd.versionName)
         return upd to downloaded
     }
 
@@ -219,33 +214,6 @@ object AppUpdateManager {
         }
         context.startActivity(intent)
         return true
-    }
-
-    private fun postUpdateReadyNotification(context: Context, versionName: String) {
-        runCatching {
-            val mgr = context.getSystemService(NotificationManager::class.java) ?: return
-            mgr.createNotificationChannel(
-                NotificationChannel("pulso_updates", "Pulso app updates", NotificationManager.IMPORTANCE_DEFAULT)
-            )
-            val tapIntent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("trigger_update", true)
-            }
-            val pi = PendingIntent.getActivity(
-                context,
-                4106,
-                tapIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val notif = NotificationCompat.Builder(context, "pulso_updates")
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("Pulso v$versionName downloaded")
-                .setContentText("Tap to install update in place without losing login.")
-                .setAutoCancel(true)
-                .setContentIntent(pi)
-                .build()
-            mgr.notify(4106, notif)
-        }
     }
 
     private fun sha256File(file: File): String? = runCatching {

@@ -1,7 +1,6 @@
 package com.pulso.hospital.data
 
-import android.os.Handler
-import android.os.Looper
+import android.os.SystemClock
 import com.pulso.hospital.BuildConfig
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -10,6 +9,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -26,33 +27,56 @@ class RealtimeClient(
         .retryOnConnectionFailure(true)
         .build()
 
-    private val handler = Handler(Looper.getMainLooper())
+    private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private val activeSocketRef = AtomicReference<WebSocket?>(null)
     private val connectedState = AtomicBoolean(false)
+    private var reconnectFuture: ScheduledFuture<*>? = null
+    private var pingFuture: ScheduledFuture<*>? = null
     @Volatile private var connecting = false
-    private var token: String? = null
+    @Volatile private var token: String? = null
     @Volatile private var closedByUser = false
+    @Volatile private var lastServerRxElapsedMs = 0L
     private var backoffMs = 500L
-
-    private val reconnectRunnable = Runnable { openSocket() }
-    private val pingRunnable = object : Runnable {
-        override fun run() {
-            val s = activeSocketRef.get()
-            if (s != null && connectedState.get() && !closedByUser) {
-                s.send("""{"type":"ping"}""")
-                handler.postDelayed(this, 15_000L)
-            }
-        }
-    }
 
     fun isConnected(): Boolean = connectedState.get()
 
     fun reconnectNowIfDisconnected() {
-        val tok = token ?: return
-        if (closedByUser || connectedState.get()) return
+        if (token == null || closedByUser || connectedState.get()) return
         backoffMs = 500L
-        handler.removeCallbacks(reconnectRunnable)
+        reconnectFuture?.cancel(false)
         openSocket()
+    }
+
+    /** Called by background loops & Doze AlarmManager ticks to detect zombie NAT sockets immediately. */
+    fun ensureAliveAndPing() {
+        if (token == null || closedByUser) return
+        val ws = activeSocketRef.get()
+        if (!connectedState.get() || ws == null) {
+            if (!connecting) {
+                backoffMs = 500L
+                reconnectFuture?.cancel(false)
+                openSocket()
+            }
+            return
+        }
+        val silenceMs = SystemClock.elapsedRealtime() - lastServerRxElapsedMs
+        if (lastServerRxElapsedMs > 0L && silenceMs > 45_000L) {
+            // Silent zombie TCP connection after Doze or router NAT timeout — replace socket cleanly
+            activeSocketRef.compareAndSet(ws, null)
+            connectedState.set(false)
+            onConnectionChange(false)
+            runCatching { ws.cancel() }
+            backoffMs = 500L
+            openSocket()
+            return
+        }
+        if (!ws.send("""{"type":"ping"}""")) {
+            activeSocketRef.compareAndSet(ws, null)
+            connectedState.set(false)
+            onConnectionChange(false)
+            runCatching { ws.cancel() }
+            openSocket()
+        }
     }
 
     fun connect(sessionToken: String) {
@@ -62,15 +86,16 @@ class RealtimeClient(
         token = sessionToken
         closedByUser = false
         backoffMs = 500L
-        handler.removeCallbacks(reconnectRunnable)
+        reconnectFuture?.cancel(false)
         openSocket()
     }
 
+    @Synchronized
     private fun openSocket() {
         val tok = token ?: return
         if (closedByUser) return
-        handler.removeCallbacks(reconnectRunnable)
-        handler.removeCallbacks(pingRunnable)
+        reconnectFuture?.cancel(false)
+        pingFuture?.cancel(false)
         connecting = true
 
         val prev = activeSocketRef.getAndSet(null)
@@ -78,21 +103,21 @@ class RealtimeClient(
 
         val encoded = URLEncoder.encode(tok, "UTF-8")
         val req = Request.Builder().url("$relayBase/ws/device?token=$encoded").build()
-        val socketHolder = AtomicReference<WebSocket?>(null)
         val newWs = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (activeSocketRef.get() !== webSocket) return
                 connecting = false
                 backoffMs = 500L
-                handler.removeCallbacks(reconnectRunnable)
+                lastServerRxElapsedMs = SystemClock.elapsedRealtime()
+                reconnectFuture?.cancel(false)
                 connectedState.set(true)
                 onConnectionChange(true)
-                handler.removeCallbacks(pingRunnable)
-                handler.postDelayed(pingRunnable, 15_000L)
+                scheduleNextPing()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (activeSocketRef.get() !== webSocket) return
+                lastServerRxElapsedMs = SystemClock.elapsedRealtime()
                 runCatching { JSONObject(text) }.getOrNull()?.let { msg ->
                     val t = msg.optString("type")
                     if (t != "ack" && t != "pong") {
@@ -109,7 +134,7 @@ class RealtimeClient(
                 if (activeSocketRef.get() !== webSocket) return
                 activeSocketRef.compareAndSet(webSocket, null)
                 connecting = false
-                handler.removeCallbacks(pingRunnable)
+                pingFuture?.cancel(false)
                 connectedState.set(false)
                 onConnectionChange(false)
                 scheduleReconnect()
@@ -119,22 +144,30 @@ class RealtimeClient(
                 if (activeSocketRef.get() !== webSocket) return
                 activeSocketRef.compareAndSet(webSocket, null)
                 connecting = false
-                handler.removeCallbacks(pingRunnable)
+                pingFuture?.cancel(false)
                 connectedState.set(false)
                 onConnectionChange(false)
                 scheduleReconnect()
             }
         })
-        socketHolder.set(newWs)
         activeSocketRef.set(newWs)
+    }
+
+    private fun scheduleNextPing() {
+        pingFuture?.cancel(false)
+        if (closedByUser || token == null) return
+        pingFuture = scheduler.schedule({
+            ensureAliveAndPing()
+            if (connectedState.get() && !closedByUser) scheduleNextPing()
+        }, 15L, TimeUnit.SECONDS)
     }
 
     private fun scheduleReconnect() {
         if (closedByUser || token == null) return
         val delay = backoffMs
         backoffMs = (backoffMs * 2).coerceAtMost(8_000L)
-        handler.removeCallbacks(reconnectRunnable)
-        handler.postDelayed(reconnectRunnable, delay)
+        reconnectFuture?.cancel(false)
+        reconnectFuture = scheduler.schedule({ openSocket() }, delay, TimeUnit.MILLISECONDS)
     }
 
     fun send(msg: JSONObject): Boolean = activeSocketRef.get()?.send(msg.toString()) ?: false
@@ -143,7 +176,9 @@ class RealtimeClient(
         closedByUser = true
         connecting = false
         token = null
-        handler.removeCallbacksAndMessages(null)
+        reconnectFuture?.cancel(false)
+        pingFuture?.cancel(false)
+        runCatching { scheduler.shutdownNow() }
         val cur = activeSocketRef.getAndSet(null)
         cur?.close(1000, "disconnect")
         connectedState.set(false)

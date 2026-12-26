@@ -116,6 +116,7 @@ class PulsoApiClient(private val apiBase: String = BuildConfig.API_BASE) {
                 .put("active_camera", activeCamera)
                 .put("monitoring_mode", mode.apiValue)
                 .put("monitoring_active", monitoringActive)
+                .put("app_version", BuildConfig.VERSION_NAME)
                 .put("has_front_camera", caps.hasFrontCamera)
                 .put("has_rear_camera", caps.hasRearCamera)
                 .put("has_torch", caps.hasTorch)
