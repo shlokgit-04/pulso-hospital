@@ -65,7 +65,7 @@ object ServiceKeepaliveScheduler {
         if (store.getToken().isNullOrBlank() || store.isRevoked() || store.isPatientRevoked()) return
 
         val req = OneTimeWorkRequestBuilder<PulsoKeepaliveWorker>()
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_FALLBACK)
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
             IMMEDIATE_UNIQUE_NAME,
