@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,6 +17,9 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -51,6 +55,7 @@ import com.pulso.hospital.ppg.PpgMode
 import com.pulso.hospital.ppg.RegionRgb
 import com.pulso.hospital.ppg.RgbSample
 import com.pulso.hospital.ppg.estimateOpticalBpTrend
+import com.pulso.hospital.update.AppUpdateManager
 import com.pulso.hospital.webrtc.WebRtcCameraEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -90,6 +95,7 @@ class MonitoringForegroundService : LifecycleService() {
         const val NOTIFICATION_ID = 4102
         const val ACTION_START_IDLE = "com.pulso.hospital.action.START_IDLE"
         const val ACTION_START_MODE = "com.pulso.hospital.action.START_MODE"
+        const val ACTION_KEEPALIVE_RESTART = "com.pulso.hospital.action.KEEPALIVE_RESTART"
         const val ACTION_STOP_SELF_TEST = "com.pulso.hospital.action.STOP_SELF_TEST"
         const val ACTION_STOP_MOOD = "com.pulso.hospital.action.STOP_MOOD"
         const val ACTION_SWITCH_CAMERA = "com.pulso.hospital.action.SWITCH_CAMERA"
@@ -98,6 +104,10 @@ class MonitoringForegroundService : LifecycleService() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_CAMERA = "camera"
         private const val TORCH_THERMAL_LIMIT_SEC = 25
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
 
         private val _state = MutableStateFlow(LiveMonitoringUiState())
         val state: StateFlow<LiveMonitoringUiState> = _state.asStateFlow()
@@ -125,12 +135,26 @@ class MonitoringForegroundService : LifecycleService() {
 
         fun startIdle(context: Context) {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, MonitoringForegroundService::class.java).apply {
-                    action = ACTION_START_IDLE
-                }
-            )
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, MonitoringForegroundService::class.java).apply {
+                        action = ACTION_START_IDLE
+                    }
+                )
+            }
+        }
+
+        fun startKeepaliveFromBackground(context: Context): Boolean {
+            return runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, MonitoringForegroundService::class.java).apply {
+                        action = ACTION_KEEPALIVE_RESTART
+                    }
+                )
+                true
+            }.getOrDefault(false)
         }
 
         fun startMode(context: Context, mode: MonitoringMode) {
@@ -188,11 +212,17 @@ class MonitoringForegroundService : LifecycleService() {
     private var surfaceProvider: Preview.SurfaceProvider? = null
     private var lastIceServers: List<PeerConnection.IceServer> = emptyList()
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var connectivityMgr: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var heartbeatJob: Job? = null
     private var torchTimerJob: Job? = null
+    private var cameraWatchdogJob: Job? = null
     private var capabilities = DeviceCapabilities()
 
     // Independent session states (critical separation!)
+    @Volatile private var foregroundEligibleForCamera = false
+    @Volatile private var firstFrameReceivedForBind = false
     @Volatile private var doctorCameraActive = false
     @Volatile private var doctorCameraLens = "front"
     @Volatile private var doctorHeartbeatActive = false
@@ -209,6 +239,7 @@ class MonitoringForegroundService : LifecycleService() {
     private var lastMoodRunMs = 0L
     private var lastMoodUploadMs = 0L
     private var lastJpegMs = 0L
+    private var lastUpdatePrefetchMs = 0L
     private var jpegBusy = false
     private var torchStartMs = 0L
     private var streamFramesInWindow = 0
@@ -216,11 +247,16 @@ class MonitoringForegroundService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         store = SessionStore(this)
         capabilities = detectCapabilities(this)
         _state.update { it.copy(capabilities = capabilities, torchSupported = capabilities.hasTorch) }
         createNotificationChannel()
         acquireWakeLock()
+        acquireWifiLock()
+        registerNetworkCallback()
+        ServiceKeepaliveScheduler.cancelAttentionNotifications(this)
+        ServiceKeepaliveScheduler.ensurePeriodicWatchdog(this)
 
         realtime = RealtimeClient(
             onConnectionChange = { connected ->
@@ -238,7 +274,6 @@ class MonitoringForegroundService : LifecycleService() {
             }
         )
 
-        moodClassifier = MoodClassifier()
         store.getToken()?.let { realtime?.connect(it) }
         startHeartbeatLoop()
     }
@@ -268,15 +303,28 @@ class MonitoringForegroundService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        val act = intent?.action
+        if (act == ACTION_START_IDLE || act == ACTION_START_MODE || act == ACTION_SWITCH_CAMERA) {
+            foregroundEligibleForCamera = true
+        } else if (act == null || act == ACTION_KEEPALIVE_RESTART) {
+            foregroundEligibleForCamera = false
+        }
         ensureForeground("Pulso monitoring ready")
+        ServiceKeepaliveScheduler.cancelAttentionNotifications(this)
 
-        when (intent?.action) {
+        when (act) {
             ACTION_REVOKE -> {
                 performRevoke(notifyServer = true, byPatient = true)
                 return START_NOT_STICKY
             }
             ACTION_APP_BACKGROUNDED -> {
                 handleUserLeftApp()
+            }
+            ACTION_KEEPALIVE_RESTART -> {
+                store.getToken()?.let { tok ->
+                    if (realtime?.isConnected() != true) realtime?.connect(tok)
+                }
+                reconcileCameraAndSessions()
             }
             ACTION_STOP_SELF_TEST -> {
                 patientSelfTestActive = false
@@ -295,6 +343,7 @@ class MonitoringForegroundService : LifecycleService() {
                 store.getToken()?.let { tok ->
                     if (realtime?.isConnected() != true) realtime?.connect(tok)
                 }
+                ServiceKeepaliveScheduler.ensurePeriodicWatchdog(this)
                 reconcileCameraAndSessions()
             }
             ACTION_START_MODE -> {
@@ -303,6 +352,7 @@ class MonitoringForegroundService : LifecycleService() {
                 store.setRevoked(false)
                 store.setPatientRevoked(false)
                 store.setLastMonitoringMode(nextMode)
+                ServiceKeepaliveScheduler.ensurePeriodicWatchdog(this)
                 when (nextMode) {
                     MonitoringMode.HEARTBEAT -> {
                         patientSelfTestActive = true
@@ -362,6 +412,11 @@ class MonitoringForegroundService : LifecycleService() {
             patientMoodActive -> MonitoringMode.MOOD
             doctorCameraActive -> MonitoringMode.CAMERA_ONLY
             else -> MonitoringMode.IDLE
+        }
+
+        if (!patientMoodActive) {
+            moodClassifier?.close()
+            moodClassifier = null
         }
 
         if (!ppgActive()) {
@@ -470,6 +525,8 @@ class MonitoringForegroundService : LifecycleService() {
                 val camera = provider.bindToLifecycle(this, selector, preview, analysis)
                 activeCameraObj = camera
                 boundLens = lens
+                firstFrameReceivedForBind = false
+                startCameraBackgroundWatchdog()
 
                 val hasFlash = camera.cameraInfo.hasFlashUnit()
                 var torchOk = false
@@ -503,9 +560,34 @@ class MonitoringForegroundService : LifecycleService() {
                     webrtc?.startOffer(wid, lastIceServers)
                 }
             }.onFailure { err ->
-                reportCameraError(lens, "Camera error: ${err.message ?: "unavailable"}")
+                cameraWatchdogJob?.cancel()
+                val msg = if (!foregroundEligibleForCamera || err is SecurityException) {
+                    ServiceKeepaliveScheduler.postCameraAttentionNotification(this)
+                    doctorCameraActive = false
+                    "Pulso was closed in Recents — tap Pulso notification on the tablet once to resume camera."
+                } else {
+                    "Camera error: ${err.message ?: "unavailable"}"
+                }
+                reportCameraError(lens, msg)
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun startCameraBackgroundWatchdog() {
+        cameraWatchdogJob?.cancel()
+        if (foregroundEligibleForCamera) return
+        cameraWatchdogJob = lifecycleScope.launch {
+            delay(3500L)
+            if (isActive && boundLens != "none" && !firstFrameReceivedForBind) {
+                doctorCameraActive = false
+                unbindCamera()
+                ServiceKeepaliveScheduler.postCameraAttentionNotification(this@MonitoringForegroundService)
+                reportCameraError(
+                    doctorCameraLens,
+                    "Android blocked background camera after Pulso was closed in Recents — tap Pulso notification once to resume."
+                )
+            }
+        }
     }
 
     private fun reportCameraError(requested: String, message: String) {
@@ -538,12 +620,15 @@ class MonitoringForegroundService : LifecycleService() {
     }
 
     private fun unbindCamera() {
+        cameraWatchdogJob?.cancel()
         torchTimerJob?.cancel()
         torchStartMs = 0L
         runCatching { activeCameraObj?.cameraControl?.enableTorch(false) }
         runCatching { analysisUseCase?.clearAnalyzer() }
         runCatching { previewUseCase?.setSurfaceProvider(null) }
         runCatching { cameraProvider?.unbindAll() }
+        moodClassifier?.close()
+        moodClassifier = null
         analysisUseCase = null
         previewUseCase = null
         activeCameraObj = null
@@ -555,6 +640,10 @@ class MonitoringForegroundService : LifecycleService() {
 
     private fun processYuvFrame(image: ImageProxy) {
         try {
+            if (!firstFrameReceivedForBind) {
+                firstFrameReceivedForBind = true
+                cameraWatchdogJob?.cancel()
+            }
             val rot = image.imageInfo.rotationDegrees
             val nowMs = SystemClock.elapsedRealtime()
             val wallNow = System.currentTimeMillis()
@@ -658,7 +747,8 @@ class MonitoringForegroundService : LifecycleService() {
                     val bytes = out.toByteArray()
                     val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     if (bmp != null) {
-                        moodClassifier?.classifyAsync(bmp, rot) { result ->
+                        val classifier = moodClassifier ?: MoodClassifier().also { moodClassifier = it }
+                        classifier.classifyAsync(bmp, rot) { result ->
                             bmp.recycle()
                             if (result == null) {
                                 _state.update { it.copy(faceDetected = false) }
@@ -1028,6 +1118,7 @@ class MonitoringForegroundService : LifecycleService() {
             )
         }
         if (byPatient) {
+            ServiceKeepaliveScheduler.cancelWatchdogs(applicationContext)
             realtime?.send(JSONObject().put("type", "revoked"))
             if (notifyServer) {
                 store.getToken()?.let { tok -> lifecycleScope.launch { api.revokeMonitoring(tok) } }
@@ -1044,11 +1135,29 @@ class MonitoringForegroundService : LifecycleService() {
         heartbeatJob?.cancel()
         heartbeatJob = lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
-                delay(15_000L)
-                sendWsState("heartbeat")
-                store.getToken()?.let { tok ->
-                    api.heartbeat(tok, boundLens, _state.value.mode, _state.value.cameraStreaming, capabilities)
+                if (wakeLock?.isHeld != true) acquireWakeLock()
+                val tok = store.getToken()
+                if (!tok.isNullOrBlank()) {
+                    if (realtime?.isConnected() != true) realtime?.connect(tok)
+                    api.heartbeat(
+                        tok,
+                        boundLens,
+                        _state.value.mode,
+                        _state.value.cameraStreaming,
+                        capabilities,
+                        lastError = _state.value.cameraError
+                    )
                 }
+                sendWsState("heartbeat")
+
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastUpdatePrefetchMs >= 10 * 60_000L) {
+                    lastUpdatePrefetchMs = nowMs
+                    AppUpdateManager.checkAndPrefetchUpdate(applicationContext)?.let { (upd, _) ->
+                        _state.update { it.copy(readyUpdateVersion = upd.versionName) }
+                    }
+                }
+                delay(15_000L)
             }
         }
     }
@@ -1077,24 +1186,54 @@ class MonitoringForegroundService : LifecycleService() {
             .setContentTitle("Pulso Hospital monitoring active")
             .setContentText(text)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openIntent)
             .addAction(0, "Revoke", revokeIntent)
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-            if (hasCam) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                val fgsTypes = if (foregroundEligibleForCamera && hasCam) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
+                startForeground(NOTIFICATION_ID, notification, fgsTypes)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                if (foregroundEligibleForCamera && hasCam) {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        }.onFailure {
+            ServiceKeepaliveScheduler.postPausedReconnectNotification(this)
         }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         handleUserLeftApp()
+        // Re-assert foreground continuity and schedule immediate recovery if OEM task clearer kills process
+        ensureForeground("Pulso staying connected in background")
+        ServiceKeepaliveScheduler.scheduleImmediateRestart(applicationContext, 1200L)
+        ServiceKeepaliveScheduler.enqueueExpeditedCheck(applicationContext)
         super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE && !patientMoodActive) {
+            moodClassifier?.close()
+            moodClassifier = null
+        }
     }
 
     private fun acquireWakeLock() {
@@ -1105,16 +1244,55 @@ class MonitoringForegroundService : LifecycleService() {
         }
     }
 
+    private fun acquireWifiLock() {
+        runCatching {
+            val wm = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "pulso:wifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        runCatching {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            connectivityMgr = cm
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    realtime?.reconnectNowIfDisconnected()
+                }
+            }
+            networkCallback = cb
+            cm.registerDefaultNetworkCallback(cb)
+        }
+    }
+
     override fun onDestroy() {
+        isRunning = false
         heartbeatJob?.cancel()
+        cameraWatchdogJob?.cancel()
         torchTimerJob?.cancel()
+        runCatching { networkCallback?.let { connectivityMgr?.unregisterNetworkCallback(it) } }
         unbindCamera()
         webrtc?.release()
         moodClassifier?.close()
+        moodClassifier = null
         realtime?.disconnect()
         analysisExecutor.shutdown()
         jpegExecutor.shutdown()
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        if (!store.isRevoked() && !store.isPatientRevoked() && !store.getToken().isNullOrBlank()) {
+            ServiceKeepaliveScheduler.scheduleImmediateRestart(applicationContext, 1500L)
+            ServiceKeepaliveScheduler.enqueueExpeditedCheck(applicationContext)
+        }
         super.onDestroy()
     }
 }

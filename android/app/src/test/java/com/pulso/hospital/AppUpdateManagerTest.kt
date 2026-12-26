@@ -10,6 +10,8 @@ class AppUpdateManagerTest {
     fun comparesSemanticVersionsCorrectly() {
         assertTrue(AppUpdateManager.isNewerVersion("2.0.1", "2.0.0"))
         assertTrue(AppUpdateManager.isNewerVersion("2.1.0", "2.0.0"))
+        assertTrue(AppUpdateManager.isNewerVersion("2.1.4", "2.1.0"))
+        assertTrue(AppUpdateManager.isNewerVersion("2.1.12", "2.1.4"))
         assertTrue(AppUpdateManager.isNewerVersion("2.1.12", "2.1.0"))
         assertTrue(AppUpdateManager.isNewerVersion("2.1.0", "2.0.9"))
         assertTrue(AppUpdateManager.isNewerVersion("10.0.0", "2.9.9"))

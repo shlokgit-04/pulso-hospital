@@ -107,5 +107,6 @@ data class LiveMonitoringUiState(
     val latestBp: BpReading? = null,
     val latestMood: MoodResult? = null,
     val faceDetected: Boolean = false,
+    val readyUpdateVersion: String? = null,
     val capabilities: DeviceCapabilities = DeviceCapabilities()
 )

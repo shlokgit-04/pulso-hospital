@@ -12,40 +12,53 @@ import com.pulso.hospital.data.MonitoringMode
 import com.pulso.hospital.data.SessionStore
 
 /**
- * Device restart recovery receiver.
+ * Device restart and in-place app-update recovery receiver.
  *
- * NOTE: On Android 14/15/16, starting a `camera` foreground service directly from BOOT_COMPLETED
- * is restricted by the OS unless the tablet is configured as a Device Owner / Kiosk app.
- * We respect Android security restrictions by posting a clear high-priority resume notification
- * that immediately restarts the last authorized monitoring session on tap.
+ * - On `MY_PACKAGE_REPLACED` (right after OTA update finishes), restarts standby telemetry
+ *   automatically in the background without requiring manual login or app launch.
+ * - On `BOOT_COMPLETED`, arms background keepalive watchdog and attempts safe standby start
+ *   (or posts a high-priority tap-to-resume notification if restricted by Android 15 boot rules).
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
-            intent.action != Intent.ACTION_LOCKED_BOOT_COMPLETED
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED
         ) return
 
         val store = SessionStore(context)
         val hasSession = !store.getToken().isNullOrBlank()
-        val lastMode = store.getLastMonitoringMode()
-        if (!hasSession || store.isRevoked() || lastMode == MonitoringMode.IDLE) return
+        if (!hasSession || store.isRevoked() || store.isPatientRevoked()) return
 
-        val mgr = context.getSystemService(NotificationManager::class.java)
+        ServiceKeepaliveScheduler.ensurePeriodicWatchdog(context)
+        val restarted = MonitoringForegroundService.startKeepaliveFromBackground(context)
+        if (restarted) return
+
+        val lastMode = store.getLastMonitoringMode()
+        val mgr = context.getSystemService(NotificationManager::class.java) ?: return
         mgr.createNotificationChannel(
-            NotificationChannel("pulso_recovery", "Monitoring recovery", NotificationManager.IMPORTANCE_HIGH)
+            NotificationChannel("pulso_recovery", "Monitoring alerts", NotificationManager.IMPORTANCE_HIGH)
         )
         val resumeIntent = PendingIntent.getActivity(
-            context, 99,
+            context,
+            99,
             Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra("resume_mode", lastMode.apiValue)
+                if (lastMode != MonitoringMode.IDLE) putExtra("resume_mode", lastMode.apiValue)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val subtitle = if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            "Pulso updated cleanly. Tap once to resume live camera readiness."
+        } else {
+            "Tablet restarted. Tap once to reconnect live hospital monitoring."
+        }
         val notification = NotificationCompat.Builder(context, "pulso_recovery")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Pulso Hospital restarted")
-            .setContentText("Tap to resume authorized ${lastMode.label.lowercase()}.")
+            .setContentTitle("Pulso Hospital ready")
+            .setContentText(subtitle)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(resumeIntent)
             .build()

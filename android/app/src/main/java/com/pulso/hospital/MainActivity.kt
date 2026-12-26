@@ -37,6 +37,7 @@ import com.pulso.hospital.data.MonitoringMode
 import com.pulso.hospital.data.PatientProfile
 import com.pulso.hospital.data.PulsoApiClient
 import com.pulso.hospital.service.MonitoringForegroundService
+import com.pulso.hospital.service.ServiceKeepaliveScheduler
 import com.pulso.hospital.ui.BloodPressureScreen
 import com.pulso.hospital.ui.HeartbeatScreen
 import com.pulso.hospital.ui.HomeScreen
@@ -53,6 +54,7 @@ class MainActivity : ComponentActivity() {
     private var boundService: MonitoringForegroundService? = null
     private var isBound = false
     private var pendingPreview: PreviewView? = null
+    private var autoTriggerUpdateFromIntent by mutableStateOf(false)
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -71,6 +73,9 @@ class MainActivity : ComponentActivity() {
         val store = (application as PulsoApp).sessionStore
         val api = PulsoApiClient()
         val resumeModeRaw = intent?.getStringExtra("resume_mode")
+        if (intent?.getBooleanExtra("trigger_update", false) == true) {
+            autoTriggerUpdateFromIntent = true
+        }
 
         setContent {
             PulsoTheme {
@@ -86,6 +91,7 @@ class MainActivity : ComponentActivity() {
                 var updateDismissedVersion by remember { mutableStateOf<String?>(null) }
                 var updateProgress by remember { mutableStateOf<Int?>(null) }
                 var updateError by remember { mutableStateOf<String?>(null) }
+                var cachedReadyVer by remember { mutableStateOf<String?>(null) }
                 var pendingApkPath by remember { mutableStateOf<String?>(null) }
                 var lastUpdateCheckMs by remember { mutableStateOf(0L) }
                 var cameraPermGranted by remember { mutableStateOf(hasCameraPermission()) }
@@ -121,6 +127,12 @@ class MainActivity : ComponentActivity() {
                 fun triggerUpdateInstall() {
                     val upd = availableUpdate ?: return
                     updateError = null
+                    val cachedReady = AppUpdateManager.getCachedVerifiedApk(this@MainActivity, upd)
+                    if (cachedReady != null) {
+                        val launched = AppUpdateManager.launchSystemInstaller(this@MainActivity, cachedReady)
+                        pendingApkPath = if (!launched) cachedReady.absolutePath else null
+                        return
+                    }
                     updateProgress = 0
                     scope.launch {
                         AppUpdateManager.downloadAndVerify(this@MainActivity, upd) { pct -> updateProgress = pct }
@@ -135,7 +147,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Auto-check GitHub Releases on launch and foreground resume (throttled 60s)
+                // Auto-check GitHub Releases + pre-download silently in background on launch and resume
                 val lifecycleOwner = LocalLifecycleOwner.current
                 DisposableEffect(lifecycleOwner) {
                     val obs = LifecycleEventObserver { _, event ->
@@ -148,10 +160,23 @@ class MainActivity : ComponentActivity() {
                                 pendingApkPath = null
                                 if (f.exists()) AppUpdateManager.launchSystemInstaller(this@MainActivity, f)
                             }
+                            val curPatient = store.getPatient()
+                            if (curPatient != null && !store.isRevoked() && hasCameraPermission()) {
+                                // Refresh foreground camera-FGS eligibility cleanly whenever tablet UI returns to foreground
+                                startIdleAndBind()
+                            }
                             val nowMs = System.currentTimeMillis()
                             if (nowMs - lastUpdateCheckMs >= 60_000L) {
                                 lastUpdateCheckMs = nowMs
-                                scope.launch { availableUpdate = AppUpdateManager.checkForUpdate() }
+                                scope.launch {
+                                    val found = AppUpdateManager.checkForUpdate()
+                                    availableUpdate = found
+                                    if (found != null) {
+                                        AppUpdateManager.checkAndPrefetchUpdate(this@MainActivity)?.let { (upd, _) ->
+                                            cachedReadyVer = upd.versionName
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -161,9 +186,34 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(patient?.id) {
                     lastUpdateCheckMs = System.currentTimeMillis()
-                    availableUpdate = AppUpdateManager.checkForUpdate()
-                    if (patient != null && resumeModeRaw.isNullOrBlank()) {
-                        ensurePermissionsAndStart(null)
+                    val found = AppUpdateManager.checkForUpdate()
+                    availableUpdate = found
+                    if (found != null) {
+                        AppUpdateManager.checkAndPrefetchUpdate(this@MainActivity)?.let { (upd, _) ->
+                            cachedReadyVer = upd.versionName
+                        }
+                        if (autoTriggerUpdateFromIntent) {
+                            autoTriggerUpdateFromIntent = false
+                            triggerUpdateInstall()
+                        }
+                    }
+                    if (patient != null) {
+                        ServiceKeepaliveScheduler.ensurePeriodicWatchdog(this@MainActivity)
+                        if (resumeModeRaw.isNullOrBlank()) ensurePermissionsAndStart(null)
+                    }
+                }
+
+                LaunchedEffect(liveState.readyUpdateVersion) {
+                    val readyVer = liveState.readyUpdateVersion
+                    if (!readyVer.isNullOrBlank() && availableUpdate?.versionName != readyVer) {
+                        availableUpdate = AppUpdateManager.checkForUpdate()
+                    }
+                }
+
+                LaunchedEffect(autoTriggerUpdateFromIntent, availableUpdate?.versionName) {
+                    if (autoTriggerUpdateFromIntent && availableUpdate != null) {
+                        autoTriggerUpdateFromIntent = false
+                        triggerUpdateInstall()
                     }
                 }
 
@@ -193,6 +243,7 @@ class MainActivity : ComponentActivity() {
                                     updateProgress != null -> "Downloading release v${updToShow.versionName} from GitHub ($updateProgress%)..."
                                     !updateError.isNullOrBlank() -> "Update error: $updateError"
                                     pendingApkPath != null -> "Permission granted — tap Update now to install v${updToShow.versionName}."
+                                    liveState.readyUpdateVersion == updToShow.versionName || cachedReadyVer == updToShow.versionName -> "Release v${updToShow.versionName} is downloaded and verified. Tap Update now for 1-tap install (login stays intact)."
                                     else -> "A newer release was published on GitHub. Your login and consent settings stay intact."
                                 }
                             )
@@ -248,6 +299,8 @@ class MainActivity : ComponentActivity() {
                             liveState = liveState,
                             cameraPermGranted = cameraPermGranted,
                             batteryOptimized = !isIgnoringBatteryOptimizations(),
+                            backgroundRestricted = ServiceKeepaliveScheduler.isBackgroundRestricted(this@MainActivity),
+                            oemKeepAliveHint = ServiceKeepaliveScheduler.oemKeepAliveHint(),
                             availableUpdate = availableUpdate,
                             updateProgress = updateProgress,
                             onInstallUpdate = { triggerUpdateInstall() },
@@ -255,11 +308,17 @@ class MainActivity : ComponentActivity() {
                                 scope.launch {
                                     val found = AppUpdateManager.checkForUpdate()
                                     availableUpdate = found
-                                    if (found != null) updateDismissedVersion = null
+                                    if (found != null) {
+                                        updateDismissedVersion = null
+                                        AppUpdateManager.checkAndPrefetchUpdate(this@MainActivity)?.let { (upd, _) ->
+                                            cachedReadyVer = upd.versionName
+                                        }
+                                    }
                                 }
                             },
                             onRequestCameraReady = { ensurePermissionsAndStart(null) },
                             onRequestBatteryExempt = { openBatteryExemption() },
+                            onOpenOemKeepAlive = { ServiceKeepaliveScheduler.openOemBackgroundSettings(this@MainActivity) },
                             onOpenHeartbeat = {
                                 screen = Screen.HEARTBEAT
                                 ensurePermissionsAndStart(MonitoringMode.HEARTBEAT)
@@ -368,11 +427,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("trigger_update", false)) {
+            autoTriggerUpdateFromIntent = true
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val store = (application as PulsoApp).sessionStore
+        if (store.getPatient() != null && !store.isRevoked() && MonitoringForegroundService.isRunning && !isBound) {
+            runCatching {
+                bindService(Intent(this, MonitoringForegroundService::class.java), conn, Context.BIND_AUTO_CREATE)
+                isBound = true
+            }
+        }
+    }
+
     override fun onStop() {
-        // Detach UI Preview cleanly and turn OFF torch automatically if user leaves the app
+        // Detach UI Preview cleanly, turn OFF torch, and unbind UI so Activity closing never drags down ForegroundService
         boundService?.attachPreviewSurface(null)
         if (!isChangingConfigurations) {
             boundService?.handleUserLeftApp()
+        }
+        if (isBound) {
+            runCatching { unbindService(conn) }
+            isBound = false
+            boundService = null
         }
         super.onStop()
     }

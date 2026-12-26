@@ -47,6 +47,14 @@ class RealtimeClient(
 
     fun isConnected(): Boolean = connectedState.get()
 
+    fun reconnectNowIfDisconnected() {
+        val tok = token ?: return
+        if (closedByUser || connectedState.get()) return
+        backoffMs = 500L
+        handler.removeCallbacks(reconnectRunnable)
+        openSocket()
+    }
+
     fun connect(sessionToken: String) {
         if ((connectedState.get() || connecting) && token == sessionToken && !closedByUser) {
             return

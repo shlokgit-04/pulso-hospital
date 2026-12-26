@@ -109,12 +109,11 @@ jobs:
           tag_name: v${{ steps.ver.outputs.version }}
           name: Pulso Hospital Edition v${{ steps.ver.outputs.version }}
           body: |
-            Automated release for **Pulso Hospital Edition v${{ steps.ver.outputs.version }}**:
-            - **Stable continuous live connection:** Eliminated overlapping socket reconnects, added keepalive pings & relay offline grace so buttons stay responsive.
-            - **Upgraded camera pipeline (640x480, 1.2 Mbps):** Sharper WebRTC + TURN NAT traversal + higher-detail relay fallback.
-            - **Strict Camera OFF power/RAM control:** Turning Camera OFF in Doctor Console unbinds CameraX completely (green camera light turns OFF immediately, zero camera RAM until turned ON again).
-            - **Auto torch safety:** Flashlight automatically turns OFF whenever you leave or minimize the app.
-            - **In-app GitHub release auto-updater:** Prompts automatically whenever a newer release is pushed to GitHub.
+            Automated in-place release for **Pulso Hospital Edition v${{ steps.ver.outputs.version }}**:
+            - **Resilient background keepalive:** Separates Activity UI teardown from ForegroundService (`stopWithTask="false"` + dynamic `remoteMessaging`/`specialUse` FGS types + `WifiLock` + WorkManager watchdog + Vivo/OPPO background settings helper) so switching to or keeping the official hospital app open stays online.
+            - **Lower idle RAM footprint:** Lazy-loads ML Kit mood detector only when Mood mode runs and cleans memory under OS trim events.
+            - **Seamless OTA in-place updates:** Pre-downloads and SHA-256 verifies new GitHub releases automatically in the background and installs over existing `v2.1.x` via `PackageInstaller` without losing patient login or settings.
+            - **Existing features intact:** 640x480 TURN/WebRTC camera, strict Camera OFF (green dot & RAM free), auto-torch OFF, 270° doctor monitor.
 
             **Production Endpoints (compiled in):**
             - Backend API: `https://qjmtuhnhrrdzshzkaowi.supabase.co/functions/v1/pulso-hospital-api`

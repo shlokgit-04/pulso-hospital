@@ -63,12 +63,15 @@ fun HomeScreen(
     liveState: LiveMonitoringUiState,
     cameraPermGranted: Boolean,
     batteryOptimized: Boolean,
+    backgroundRestricted: Boolean,
+    oemKeepAliveHint: String,
     availableUpdate: AppUpdateInfo?,
     updateProgress: Int?,
     onInstallUpdate: () -> Unit,
     onCheckUpdates: () -> Unit,
     onRequestCameraReady: () -> Unit,
     onRequestBatteryExempt: () -> Unit,
+    onOpenOemKeepAlive: () -> Unit,
     onOpenHeartbeat: () -> Unit,
     onOpenBp: () -> Unit,
     onOpenMood: () -> Unit,
@@ -166,7 +169,9 @@ fun HomeScreen(
                                 color = PulsoRedDark
                             )
                             Text(
-                                if (updateProgress != null) "Downloading update ($updateProgress%)..." else "Your account and settings stay intact during update.",
+                                if (updateProgress != null) "Downloading update ($updateProgress%)..."
+                                else if (liveState.readyUpdateVersion == availableUpdate.versionName) "Downloaded and verified — tap Update for 1-tap install."
+                                else "Your account and settings stay intact during update.",
                                 fontSize = 12.sp,
                                 color = PulsoInkSecondary
                             )
@@ -196,24 +201,42 @@ fun HomeScreen(
                             Text("Allow", color = PulsoRed, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                } else if (batteryOptimized) {
-                    Row(
+                } else {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = 12.dp)
                             .clip(RoundedCornerShape(14.dp))
-                            .background(PulsoSurface)
-                            .border(1.dp, PulsoBorder, RoundedCornerShape(14.dp))
+                            .background(if (batteryOptimized || backgroundRestricted) PulsoRedSoft else PulsoSurface)
+                            .border(1.dp, if (batteryOptimized || backgroundRestricted) PulsoRedBorder else PulsoBorder, RoundedCornerShape(14.dp))
                             .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Keep live connection reliable in background", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = PulsoInk)
-                            Text("Set battery usage to Unrestricted so your connection never drops.", fontSize = 12.sp, color = PulsoInkSecondary)
-                        }
-                        TextButton(onClick = onRequestBatteryExempt) {
-                            Text("Allow", color = PulsoRed, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    if (batteryOptimized || backgroundRestricted) "Keep Pulso online while using Hospital App"
+                                    else "Background keepalive tips for this tablet",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (batteryOptimized || backgroundRestricted) PulsoRedDark else PulsoInk
+                                )
+                                Text(oemKeepAliveHint, fontSize = 12.sp, color = PulsoInkSecondary)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (batteryOptimized) {
+                                    TextButton(onClick = onRequestBatteryExempt) {
+                                        Text("Battery", color = PulsoRed, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                TextButton(onClick = onOpenOemKeepAlive) {
+                                    Text("Settings", color = PulsoRed, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
                     }
                 }
@@ -263,7 +286,7 @@ fun HomeScreen(
 
                 Spacer(Modifier.height(22.dp))
                 Text(
-                    "Camera hardware remains completely OFF (green camera indicator off, zero camera RAM) unless a test runs or your doctor switches it ON. Flashlight torch turns OFF automatically when you leave the app.",
+                    "Camera hardware remains completely OFF (green camera indicator off, zero camera RAM) unless a test runs or your doctor switches it ON. Flashlight torch turns OFF automatically when you leave the app. Use Home or Recents Lock (avoid force-swiping Pulso) while opening the official hospital app so monitoring stays online.",
                     fontSize = 12.sp,
                     color = PulsoInkMuted,
                     lineHeight = 18.sp
